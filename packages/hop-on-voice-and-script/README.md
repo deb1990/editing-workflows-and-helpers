@@ -11,7 +11,7 @@ Tools, skills, and synthesis pipelines for Debarshi's **Hop On** travel document
 ### 2. `.agents/skills/` (Antigravity Auto-Discovery)
 - **`hopon-scriptwriter`**: Authentically crafts spoken voiceover scripts in Debarshi's signature Kolkata Banglish style (pure spoken narration text, zero visual/production tags).
 
-> **Note**: Placed inside `.agents/skills/` so `agy` (Google Antigravity) automatically discovers and registers it when opening this repository.
+> **Note**: Placed inside `.agents/skills/` so `agy` (Google Antigravity) automatically discovers and registers it. This package lives in the [editing-workflows-and-helpers](../../README.md) monorepo, so open **this folder** (`packages/hop-on-voice-and-script`) in `agy` for the skills to be picked up. Run the commands below from this folder too.
 
 ## End-to-End Workflow
 
