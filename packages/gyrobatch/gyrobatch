@@ -1,0 +1,255 @@
+#!/bin/zsh
+# gyrobatch — batch-stabilise video clips with Gyroflow.
+
+set -u
+VERSION=1.0.0
+PROG=${0:t}
+# Prefer the un-sandboxed copy in ~/Applications (the /Applications one can't read files from the CLI)
+GF="$HOME/Applications/Gyroflow.app/Contents/MacOS/gyroflow"
+[[ -x $GF ]] || GF="/Applications/Gyroflow.app/Contents/MacOS/gyroflow"
+
+SMOOTHNESS=0.5
+LENS=1.0
+CODEC=h265
+ZOOM=static
+JOBS=1
+OVERWRITE=0
+DRY_RUN=0
+
+usage() {
+  cat <<EOF
+$PROG $VERSION — batch-stabilise video clips with Gyroflow
+
+Usage:
+  $PROG -i <src_folder> -o <dest_folder> [options]
+
+Keeps each clip's original resolution and bitrate, copies audio,
+and writes output with the same file name into the output folder.
+
+Required:
+  -i, --src <folder>       folder with the original clips
+  -o, --dest <folder>      folder to write stabilised clips to
+
+Options:
+  -s, --smoothness <0-1>   stabilisation smoothness        (default: $SMOOTHNESS)
+  -l, --lens <0-1>         lens correction amount          (default: $LENS)
+  -c, --codec <name>       h265 | h264 | prores | av1      (default: $CODEC)
+  -z, --zoom <mode>        static  - one fixed crop for the whole clip, no black bars
+                           dynamic - crop follows the shake (dolly-zoom look)
+                           none    - no crop, black edges visible  (default: $ZOOM)
+  -j, --jobs <n>           clips to render in parallel     (default: $JOBS)
+  -f, --overwrite          re-render clips that already exist in dest
+  -n, --dry-run            show what would be rendered, don't render
+  -h, --help               show this help
+  -v, --version            show version
+
+Examples:
+  $PROG -i ~/Footage/Sony -o ~/Footage/SonyF
+  $PROG --src ~/Footage/Sony --dest ~/Footage/SonyF -s 0.5 -c prores
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+# ---- parse args ----
+zparseopts -D -E -F -- \
+  i:=o_i -src:=o_i \
+  o:=o_o -dest:=o_o \
+  s:=o_s -smoothness:=o_s \
+  l:=o_l -lens:=o_l \
+  c:=o_c -codec:=o_c \
+  z:=o_z -zoom:=o_z \
+  j:=o_j -jobs:=o_j \
+  f=o_f -overwrite=o_f \
+  n=o_n -dry-run=o_n \
+  h=o_h -help=o_h \
+  v=o_v -version=o_v \
+  2>/dev/null || { usage >&2; exit 2; }
+
+(( ${#o_h} )) && { usage; exit 0; }
+(( ${#o_v} )) && { echo "$PROG $VERSION"; exit 0; }
+(( ${#o_s} )) && SMOOTHNESS=${o_s[-1]#=}
+(( ${#o_l} )) && LENS=${o_l[-1]#=}
+(( ${#o_c} )) && CODEC=${${o_c[-1]#=}:l}
+(( ${#o_z} )) && ZOOM=${${o_z[-1]#=}:l}
+(( ${#o_j} )) && JOBS=${o_j[-1]#=}
+(( ${#o_f} )) && OVERWRITE=1
+(( ${#o_n} )) && DRY_RUN=1
+[[ ${1:-} == "--" ]] && shift
+
+(( $# == 0 )) || die "unexpected argument: $1 (use -i/--src and -o/--dest)"
+(( ${#o_i} )) || die "missing -i/--src <folder> (see --help)"
+(( ${#o_o} )) || die "missing -o/--dest <folder> (see --help)"
+SRC=${${o_i[-1]#=}%/}
+DST=${${o_o[-1]#=}%/}
+
+# ---- validate ----
+is_unit() { [[ $1 =~ '^(0(\.[0-9]+)?|1(\.0+)?|\.[0-9]+)$' ]]; }
+is_unit "$SMOOTHNESS" || die "smoothness must be between 0 and 1 (got '$SMOOTHNESS')"
+is_unit "$LENS"       || die "lens must be between 0 and 1 (got '$LENS')"
+[[ $JOBS =~ '^[1-9][0-9]*$' ]] || die "jobs must be a positive integer (got '$JOBS')"
+
+case $CODEC in
+  h265|hevc) GF_CODEC="H.265/HEVC"; EXT=mp4 ;;
+  h264|avc)  GF_CODEC="H.264/AVC";  EXT=mp4 ;;
+  prores)    GF_CODEC="ProRes";     EXT=mov ;;
+  av1)       GF_CODEC="AV1";        EXT=mp4 ;;
+  *) die "unknown codec '$CODEC' (use h265, h264, prores or av1)" ;;
+esac
+
+case $ZOOM in
+  static)  ZOOM_WINDOW=-1 ;;
+  dynamic) ZOOM_WINDOW=4 ;;
+  none)    ZOOM_WINDOW=0 ;;
+  *) die "unknown zoom mode '$ZOOM' (use static, dynamic or none)" ;;
+esac
+
+[[ -d $SRC ]] || die "source folder not found: $SRC"
+[[ -x $GF ]]  || die "Gyroflow not found (brew install --cask gyroflow)"
+command -v ffprobe >/dev/null || die "ffprobe not found (brew install ffmpeg)"
+
+setopt nullglob nocaseglob
+files=("$SRC"/*.mp4(.oL))   # regular files, smallest first
+total=${#files[@]}
+(( total )) || die "no MP4 files in $SRC"
+
+PRESET="{ 'version': 2, 'stabilization': { 'lens_correction_amount': $LENS, 'adaptive_zoom_window': $ZOOM_WINDOW, 'smoothing_params': [ { 'name': 'smoothness', 'value': $SMOOTHNESS } ] } }"
+
+echo "Smoothness: $SMOOTHNESS | Lens: $LENS | Zoom: $ZOOM | Codec: $GF_CODEC | Jobs: $JOBS | Files: $total"
+(( DRY_RUN )) || mkdir -p "$DST" || die "cannot create $DST"
+
+# ---- helpers ----
+human_size() {  # bytes -> "1.2 GB"
+  local b=$1
+  if   (( b >= 1073741824 )); then printf "%.1f GB" $(( b / 1073741824.0 ))
+  elif (( b >= 1048576 ));    then printf "%.0f MB" $(( b / 1048576.0 ))
+  else printf "%d KB" $(( b / 1024 )); fi
+}
+fmt_time() {  # seconds -> "1m05s"
+  local t=${1%.*}; t=${t:-0}
+  (( t >= 60 )) && printf "%dm%02ds" $((t/60)) $((t%60)) || printf "%ds" $t
+}
+bar() {  # pct -> [#####-----]
+  local n=$(( ${1%.*} / 5 )) out=""
+  (( n > 20 )) && n=20
+  local H="####################" D="--------------------"
+  out=${H[1,n]}${D[1,20-n]}
+  print -rn -- "[$out]"
+}
+
+# probe one clip: sets RES BR SIZE INFO
+probe() {
+  local f=$1 w h r
+  IFS=, read -r w h r <<< "$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height,bit_rate -of csv=p=0 "$f")"
+  RES="${w}x${h}"
+  BR=$(( ${r:-0} / 1000000 ))
+  SIZE=$(human_size $(stat -f %z "$f"))
+  INFO=$(printf "%-9s %4s Mbps %8s" "$RES" "$BR" "$SIZE")
+}
+
+# ---- render one clip in the background; reports progress via a state file ----
+render_bg() {
+  local f=$1 out=$2 params=$3 st=$4 t0=$SECONDS line rc
+  print -r -- "rendering 0 -" > "$st"
+  "$GF" -f --stdout-progress --preset "$PRESET" -p "$params" "$f" 2>/dev/null | while IFS= read -r line; do
+    [[ $line =~ '\(([0-9.]+)%\) ETA ([^ ]+)' ]] && print -r -- "rendering $match[1] $match[2]" > "$st"
+  done
+  rc=${pipestatus[1]}
+  if (( rc == 0 )) && [[ -s $out ]]; then
+    print -r -- "done $(( SECONDS - t0 ))" > "$st"
+  else
+    rm -f "$out"
+    print -r -- "failed $(( SECONDS - t0 ))" > "$st"
+  fi
+}
+
+STATE_DIR=$(mktemp -d -t gyrobatch)
+trap 'rm -rf "$STATE_DIR"' EXIT
+trap 'print; print "Interrupted."; kill 0 2>/dev/null; exit 130' INT TERM
+
+TTY=0; [[ -t 1 ]] && TTY=1
+typeset -A A_NAME A_INFO A_PID   # active jobs, keyed by index
+drawn=0 ndone=0 nfail=0 nskip=0
+failed=()
+
+clear_board() { (( TTY && drawn )) && printf '\e[%dA\e[J' $drawn; drawn=0; }
+
+# check finished jobs, print their final line, redraw live board
+refresh() {
+  local k state a b
+  clear_board
+  for k in ${(k)A_PID}; do
+    read -r state a b < "$STATE_DIR/$k" 2>/dev/null
+    kill -0 ${A_PID[$k]} 2>/dev/null && [[ $state == rendering ]] && continue
+    wait ${A_PID[$k]} 2>/dev/null
+    read -r state a b < "$STATE_DIR/$k" 2>/dev/null
+    if [[ $state == done ]]; then
+      ndone=$((ndone + 1))
+      printf "✓ [%d/%d] %-8s %s  done in %s\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "$(fmt_time $a)"
+    else
+      nfail=$((nfail + 1)); failed+=("${A_NAME[$k]}")
+      printf "✗ [%d/%d] %-8s %s  FAILED\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}"
+    fi
+    unset "A_PID[$k]" "A_NAME[$k]" "A_INFO[$k]"
+  done
+  (( TTY )) || return
+  for k in ${(onk)A_PID}; do
+    read -r state a b < "$STATE_DIR/$k" 2>/dev/null
+    a=${a:-0}; b=${b:--}
+    printf "  [%d/%d] %-8s %s  %s %5.1f%%  ETA %s\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "$(bar $a)" $a "$b"
+    drawn=$((drawn + 1))
+  done
+  printf "  Overall: %d done, %d failed, %d skipped, %d rendering, %d left\n" \
+    $ndone $nfail $nskip ${#A_PID} $(( total - ndone - nfail - nskip - ${#A_PID} ))
+  drawn=$((drawn + 1))
+}
+
+# ---- main loop ----
+i=0
+for f in "${files[@]}"; do
+  i=$((i + 1))
+  name=${${f:t}%.*}
+  out="$DST/$name.$EXT"
+  probe "$f"
+
+  if [[ -e $out && $OVERWRITE -eq 0 ]]; then
+    clear_board; nskip=$((nskip + 1))
+    printf "– [%d/%d] %-8s %s  skipped (exists)\n" $i $total "$name" "$INFO"
+    continue
+  fi
+
+  if [[ $GF_CODEC == ProRes ]]; then
+    params="{ 'codec': '$GF_CODEC', 'audio_codec': 'Copy', 'output_path': '$out' }"
+  elif (( BR > 0 )); then
+    params="{ 'codec': '$GF_CODEC', 'bitrate': $BR, 'audio_codec': 'Copy', 'output_path': '$out' }"
+  else
+    clear_board; nfail=$((nfail + 1)); failed+=("$name")
+    printf "✗ [%d/%d] %-8s %s  FAILED (couldn't read bitrate)\n" $i $total "$name" "$INFO"
+    continue
+  fi
+
+  if (( DRY_RUN )); then
+    printf "  [%d/%d] %-8s %s  -> %s\n" $i $total "$name" "$INFO" "$out"
+    continue
+  fi
+
+  # wait for a free slot, refreshing the display
+  while (( ${#A_PID} >= JOBS )); do refresh; sleep 1; done
+
+  render_bg "$f" "$out" "$params" "$STATE_DIR/$i" &
+  bgpid=$!
+  A_PID[$i]=$bgpid
+  A_NAME[$i]=$name
+  A_INFO[$i]=$INFO
+  (( TTY )) || printf "  [%d/%d] %-8s %s  rendering\n" $i $total "$name" "$INFO"
+done
+
+while (( ${#A_PID} )); do refresh; (( ${#A_PID} )) && sleep 1; done
+clear_board
+
+(( DRY_RUN )) && exit 0
+print "Finished: $ndone rendered, $nskip skipped, $nfail failed (of $total)."
+if (( nfail )); then
+  print "Failed:"; printf "  %s\n" $failed
+  exit 1
+fi
