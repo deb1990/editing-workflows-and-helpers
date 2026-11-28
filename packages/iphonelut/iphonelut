@@ -1,0 +1,421 @@
+#!/bin/zsh
+# iphonelut — find iPhone log / Final Cut Camera clips and apply Apple's official Log to Rec.709 LUT.
+
+set -u
+VERSION=1.0.0
+PROG=${0:t}
+
+LUT1=""
+LUT2=""
+CODEC=auto
+JOBS=1
+RECURSIVE=0
+FCC_ONLY=0
+OVERWRITE=0
+DRY_RUN=0
+
+usage() {
+  cat <<EOF
+$PROG $VERSION — apply Apple's official Log to Rec.709 LUT to iPhone clips
+
+Usage:
+  $PROG -i <src_folder> -o <dest_folder> [options]
+
+Picks clips by their metadata:
+  Apple Log / Apple Log 2 (any camera app)   matching LUT applied, saved as Rec.709
+  Final Cut Camera, not log                  copied unchanged
+  anything else                              ignored
+Original clips are never modified.
+
+Required:
+  -i, --src <folder>       folder with the original clips
+  -o, --dest <folder>      folder to write the converted clips to
+
+Options:
+  -r, --recursive          include subfolders (structure is kept in dest)
+      --fcc-only           only clips shot with Final Cut Camera
+  -c, --codec <name>       auto | h265 | prores | h264     (default: $CODEC)
+                           auto: ProRes stays ProRes, everything else becomes H.265
+      --lut <file>         .cube for Apple Log             (default: Apple's, found on this Mac)
+      --lut2 <file>        .cube for Apple Log 2           (default: Apple's, from Final Cut Pro)
+  -j, --jobs <n>           clips to convert in parallel    (default: $JOBS)
+  -f, --overwrite          redo clips that already exist in dest
+  -n, --dry-run            show what would be done, don't write anything
+  -h, --help               show this help
+  -v, --version            show version
+
+Examples:
+  $PROG -i ~/Footage/iPhone -o ~/Footage/iPhone709 -n
+  $PROG -i ~/Footage/iPhone -o ~/Footage/iPhone709 -j 2
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+# ---- parse args ----
+zparseopts -D -E -F -- \
+  i:=o_i -src:=o_i \
+  o:=o_o -dest:=o_o \
+  c:=o_c -codec:=o_c \
+  -lut:=o_l1 \
+  -lut2:=o_l2 \
+  -fcc-only=o_fcc \
+  j:=o_j -jobs:=o_j \
+  r=o_r -recursive=o_r \
+  f=o_f -overwrite=o_f \
+  n=o_n -dry-run=o_n \
+  h=o_h -help=o_h \
+  v=o_v -version=o_v \
+  2>/dev/null || { usage >&2; exit 2; }
+
+(( ${#o_h} )) && { usage; exit 0; }
+(( ${#o_v} )) && { echo "$PROG $VERSION"; exit 0; }
+(( ${#o_c} )) && CODEC=${${o_c[-1]#=}:l}
+(( ${#o_l1} )) && LUT1=${o_l1[-1]#=}
+(( ${#o_l2} )) && LUT2=${o_l2[-1]#=}
+(( ${#o_j} )) && JOBS=${o_j[-1]#=}
+(( ${#o_fcc} )) && FCC_ONLY=1
+(( ${#o_r} )) && RECURSIVE=1
+(( ${#o_f} )) && OVERWRITE=1
+(( ${#o_n} )) && DRY_RUN=1
+[[ ${1:-} == "--" ]] && shift
+
+(( $# == 0 )) || die "unexpected argument: $1 (use -i/--src and -o/--dest)"
+(( ${#o_i} )) || die "missing -i/--src <folder> (see --help)"
+(( ${#o_o} )) || die "missing -o/--dest <folder> (see --help)"
+SRC=${o_i[-1]#=}
+DST=${o_o[-1]#=}
+
+# ---- validate ----
+[[ $JOBS =~ '^[1-9][0-9]*$' ]] || die "jobs must be a positive integer (got '$JOBS')"
+case $CODEC in
+  auto|h265|prores|h264) ;;
+  hevc) CODEC=h265 ;;
+  avc)  CODEC=h264 ;;
+  *) die "unknown codec '$CODEC' (use auto, h265, prores or h264)" ;;
+esac
+[[ -n $SRC && -d $SRC ]] || die "source folder not found: $SRC"
+[[ -n $DST ]] || die "dest folder is empty"
+[[ -z $LUT1 || -f $LUT1 ]] || die "LUT not found: $LUT1"
+[[ -z $LUT2 || -f $LUT2 ]] || die "LUT not found: $LUT2"
+SRC=${SRC:A}
+DST=${DST:A}
+for c in ffmpeg ffprobe perl; do
+  command -v $c >/dev/null || die "$c not found (brew install ffmpeg)"
+done
+
+# Never let outputs land on top of originals: src and dest must not contain each other
+inside() {  # is $1 the same as, or inside, $2?
+  local p=$1
+  while [[ $p != / ]]; do
+    [[ $p -ef $2 ]] && return 0
+    p=${p:h}
+  done
+  return 1
+}
+inside "$DST" "$SRC" && die "dest must not be the source folder or inside it"
+inside "$SRC" "$DST" && die "source must not be inside the dest folder"
+
+setopt nullglob nocaseglob
+if (( RECURSIVE )); then
+  files=("$SRC"/**/*.(mov|mp4|m4v)(.oL))   # regular files, smallest first
+else
+  files=("$SRC"/*.(mov|mp4|m4v)(.oL))
+fi
+total=${#files[@]}
+(( total )) || die "no MOV/MP4/M4V files in $SRC"
+
+# ---- find Apple's LUTs ----
+LUTDIR="$HOME/Library/Application Support/ProApps"
+FCP="/Applications/Final Cut Pro.app/Contents/Frameworks/Helium.framework/Versions/A/Resources"
+setopt nullglob
+if [[ -z $LUT1 ]]; then
+  c=("$LUTDIR"/(Camera|Custom)\ LUTs/AppleLogToRec709*.cube(N) "$FCP"/AppleLogToRec709*.3dlut(N))
+  LUT1=${c[1]:-}
+fi
+if [[ -z $LUT2 ]]; then
+  c=("$LUTDIR"/(Camera|Custom)\ LUTs/AppleLog2ToRec709*.cube(N) "$FCP"/AppleLog2ToRec709*3dlut(N))
+  LUT2=${c[1]:-}
+fi
+
+STATE_DIR=$(mktemp -d -t iphonelut) || die "cannot create temp folder"
+trap 'rm -rf "$STATE_DIR"' EXIT
+
+# put a LUT at a plain temp path; Final Cut's .3dlut (65^3 big-endian 16-bit RGB) becomes a .cube
+prepare_lut() {
+  [[ $1 == *3dlut ]] || { cp "$1" "$2"; return; }
+  perl -e '
+    my ($in, $out) = @ARGV; my $n = 65;
+    open(my $i, "<:raw", $in) or die; local $/; my $d = <$i>;
+    length($d) == $n**3 * 6 or die "unexpected size\n";
+    open(my $o, ">", $out) or die;
+    print $o "LUT_3D_SIZE $n\n";
+    my @v = unpack("n*", $d);
+    for (my $k = 0; $k < @v; $k += 3) { printf $o "%.8f %.8f %.8f\n", map { $_ / 65535 } @v[$k .. $k+2] }
+    close($o) or die;
+  ' "$1" "$2" 2>/dev/null
+}
+[[ -z $LUT1 ]] || prepare_lut "$LUT1" "$STATE_DIR/log1.cube" || die "cannot read LUT: $LUT1"
+[[ -z $LUT2 ]] || prepare_lut "$LUT2" "$STATE_DIR/log2.cube" || die "cannot read LUT: $LUT2"
+
+echo "LUT (Apple Log):   ${LUT1:-not found}"
+echo "LUT (Apple Log 2): ${LUT2:-not found}"
+echo "Codec: $CODEC | Recursive: $RECURSIVE | Jobs: $JOBS | Files: $total"
+(( DRY_RUN )) || mkdir -p "$DST" || die "cannot create $DST"
+
+# ---- helpers ----
+human_size() {  # bytes -> "1.2 GB"
+  local b=$1
+  if   (( b >= 1073741824 )); then printf "%.1f GB" $(( b / 1073741824.0 ))
+  elif (( b >= 1048576 ));    then printf "%.0f MB" $(( b / 1048576.0 ))
+  else printf "%d KB" $(( b / 1024 )); fi
+}
+fmt_time() {  # seconds -> "1m05s"
+  local t=${1%.*}; t=${t:-0}
+  (( t >= 60 )) && printf "%dm%02ds" $((t/60)) $((t%60)) || printf "%ds" $t
+}
+bar() {  # pct -> [#####-----]
+  local n=$(( ${1%.*} / 5 ))
+  (( n > 20 )) && n=20
+  local H="####################" D="--------------------"
+  print -rn -- "[${H[1,n]}${D[1,20-n]}]"
+}
+
+# classify one clip from its header: sets LOG (log1|log2|other|none) and FCC (0|1)
+classify() {
+  local res
+  res=$(perl -e '
+    open(my $fh, "<:raw", $ARGV[0]) or exit 1;
+    my ($end, $pos) = (-s $fh, 0);
+    while ($pos + 8 <= $end) {
+      my $b; seek($fh, $pos, 0); read($fh, $b, 16);
+      my ($size, $type) = unpack("N a4", $b);
+      if ($size == 1) { $size = unpack("Q>", substr($b, 8, 8)) } elsif ($size == 0) { $size = $end - $pos }
+      last if $size < 8;
+      if ($type eq "moov") {
+        exit 1 if $size > 1<<30 || $pos + $size > $end;
+        my $m; seek($fh, $pos, 0); read($fh, $m, $size);
+        my $log = "none";
+        while ($m =~ /(.{4})logs(com\.apple\.[a-z0-9.\-]+)/sg) {
+          next unless unpack("N", $1) == 8 + length $2;
+          $log = $2 eq "com.apple.rec2020.apple-log" ? "log1"
+               : $2 eq "com.apple.apple-wide-gamut.apple-log" ? "log2" : "other";
+          last;
+        }
+        print "$log ", ($m =~ /Final Cut Camera/ ? 1 : 0); exit 0;
+      }
+      $pos += $size;
+    }
+    exit 1;
+  ' "$1" 2>/dev/null) || return 1
+  LOG=${res% *} FCC=${res#* }
+}
+
+# probe one clip: sets W H VCODEC BR(bits/s) FPS DUR(seconds)
+probe() {
+  local line
+  W=0 H=0 VCODEC="" BR=0 FPS=30 DUR=0
+  while IFS= read -r line; do
+    case $line in
+      codec_name=*)  VCODEC=${line#*=} ;;
+      width=<->)     W=${line#*=} ;;
+      height=<->)    H=${line#*=} ;;
+      bit_rate=<->)  BR=${line#*=} ;;
+      avg_frame_rate=[1-9]*/[1-9]*) FPS=$(( ${${line#*=}%/*}.0 / ${line#*/} )) ;;
+    esac
+  done < <(ffprobe -v error -select_streams v:0 \
+    -show_entries stream=codec_name,width,height,bit_rate,avg_frame_rate -of default=nw=1 "$1" 2>/dev/null)
+  DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null)
+  [[ $DUR =~ '^[0-9.]+$' ]] || DUR=0
+  (( W > 0 && H > 0 && DUR > 0 ))
+}
+
+# ---- convert one clip in the background; reports progress via files ----
+convert_bg() {
+  local f=$1 out=$2 log=$3 st=$4 part="$2.part" t0=$SECONDS why="" note="" codec=$CODEC
+  local w=$W h=$H dur=$DUR br=$BR idx ac pixfmt maxbr
+  local -a venc amap
+  rm -f "$part"
+
+  if [[ $codec == auto ]]; then
+    [[ $VCODEC == prores ]] && codec=prores || codec=h265
+  fi
+  # ProRes bitrates make no sense for H.26x, so cap them by picture size
+  maxbr=$(( w * h * FPS * 0.2 ))
+  maxbr=${maxbr%.*}
+  (( br > 0 )) && [[ $VCODEC != prores ]] || br=$maxbr
+  case $codec in
+    h265)   pixfmt=p010le
+            venc=(-c:v hevc_videotoolbox -profile:v main10 -b:v $br -tag:v hvc1) ;;
+    h264)   pixfmt=yuv420p
+            venc=(-c:v h264_videotoolbox -profile:v high -b:v $br) ;;
+    prores) pixfmt=p210le
+            venc=(-c:v prores_videotoolbox -profile:v hq) ;;
+  esac
+
+  # keep every audio track ffmpeg understands (it can't copy Apple's spatial APAC track)
+  while IFS=, read -r idx ac; do
+    [[ -n $idx ]] || continue
+    if [[ -z $ac || $ac == (apac|none|unknown) ]]; then note="spatial audio track dropped"
+    else amap+=(-map 0:$idx); fi
+  done < <(ffprobe -v error -select_streams a -show_entries stream=index,codec_name -of csv=p=0 "$f" 2>/dev/null)
+
+  # Apple Log is BT.2020 YCbCr; the LUT works on full-range RGB and outputs Rec.709
+  local sws="flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"
+  local vf="setparams=colorspace=bt2020nc,scale=in_color_matrix=bt2020:out_range=pc:$sws,format=gbrp16le"
+  vf+=",lut3d=file=$STATE_DIR/$log.cube:interp=tetrahedral"
+  vf+=",scale=out_color_matrix=bt709:out_range=tv:$sws,format=$pixfmt"
+  vf+=",setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+
+  if ! ffmpeg -nostdin -v error -y -progress "$st.progress" -i "$f" \
+      -map 0:v:0 "${amap[@]}" -vf "$vf" "${venc[@]}" -c:a copy -fps_mode passthrough \
+      -map_metadata 0 -movflags +use_metadata_tags+write_colr -f mov "$part" 2>"$st.err"; then
+    why="ffmpeg: $(tail -1 "$st.err")"
+  elif ! probe "$part"; then
+    why="output unreadable"
+  elif (( W * H != w * h || DUR < dur - 0.5 || DUR > dur + 0.5 )); then
+    why="output size or duration doesn't match"
+  else
+    touch -r "$f" "$part"
+    mv -f "$part" "$out" || why="couldn't move into place"
+  fi
+  if [[ -z $why ]]; then
+    print -r -- "done $(( SECONDS - t0 )) $note" > "$st"
+  else
+    rm -f "$part"
+    print -r -- "failed 0 $why" > "$st"
+  fi
+}
+
+# ---- copy a non-log Final Cut Camera clip unchanged (APFS clone when possible) ----
+copy_bg() {
+  local f=$1 out=$2 st=$3 part="$2.part" t0=$SECONDS
+  rm -f "$part"
+  if { cp -cp "$f" "$part" 2>/dev/null || { rm -f "$part"; cp -p "$f" "$part" 2>/dev/null; } } &&
+     chflags nouchg "$part" && [[ $(stat -f %z "$f") == $(stat -f %z "$part") ]] && mv -f "$part" "$out"; then
+    print -r -- "done $(( SECONDS - t0 ))" > "$st"
+  else
+    rm -f "$part"
+    print -r -- "failed 0 copy failed" > "$st"
+  fi
+}
+
+typeset -A A_NAME A_INFO A_PID A_OUT A_DUR A_KIND   # active jobs, keyed by index
+typeset -A SEEN
+
+interrupted() {
+  local k kids
+  trap '' INT TERM
+  for k in ${(k)A_PID}; do
+    kids=($(pgrep -P ${A_PID[$k]}))   # look up children before they are orphaned
+    kill ${A_PID[$k]} $kids 2>/dev/null
+  done
+  wait 2>/dev/null
+  sleep 0.5
+  for k in ${(k)A_OUT}; do rm -f "${A_OUT[$k]}.part"; done
+  print; print "Interrupted."
+  exit 130
+}
+trap interrupted INT TERM
+
+TTY=0; [[ -t 1 ]] && TTY=1
+drawn=0 nlut=0 ncopy=0 nfail=0 nskip=0 nother=0
+failed=()
+
+clear_board() { (( TTY && drawn )) && printf '\e[%dA\e[J' $drawn; drawn=0; }
+
+# check finished jobs, print their final line, redraw live board
+refresh() {
+  local k state a note us pct
+  clear_board
+  for k in ${(k)A_PID}; do
+    kill -0 ${A_PID[$k]} 2>/dev/null && continue
+    wait ${A_PID[$k]} 2>/dev/null
+    state="" a=0 note=""
+    [[ -r $STATE_DIR/$k ]] && read -r state a note < "$STATE_DIR/$k"
+    if [[ $state == done ]]; then
+      if [[ ${A_KIND[$k]} == copy ]]; then ncopy=$((ncopy + 1)); else nlut=$((nlut + 1)); fi
+      printf "✓ [%d/%d] %-8s %s  done in %s%s\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "$(fmt_time $a)" "${note:+ ($note)}"
+    else
+      nfail=$((nfail + 1)); failed+=("${A_NAME[$k]}")
+      printf "✗ [%d/%d] %-8s %s  FAILED (%s)\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "${note:-unknown error}"
+    fi
+    unset "A_PID[$k]" "A_NAME[$k]" "A_INFO[$k]" "A_OUT[$k]" "A_DUR[$k]" "A_KIND[$k]"
+  done
+  (( TTY )) || return 0
+  for k in ${(onk)A_PID}; do
+    us=$(tail -20 "$STATE_DIR/$k.progress" 2>/dev/null | sed -n 's/^out_time_us=\([0-9]*\)$/\1/p' | tail -1)
+    pct=$(( ${us:-0} / 10000.0 / ${A_DUR[$k]} ))
+    (( pct > 100 )) && pct=100
+    printf "  [%d/%d] %-8s %s  %s %5.1f%%\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "$(bar $pct)" $pct
+    drawn=$((drawn + 1))
+  done
+  printf "  Overall: %d converted, %d copied, %d failed, %d skipped, %d not iPhone log/FCC, %d running, %d left\n" \
+    $nlut $ncopy $nfail $nskip $nother ${#A_PID} \
+    $(( total - nlut - ncopy - nfail - nskip - nother - ${#A_PID} ))
+  drawn=$((drawn + 1))
+}
+
+# final line for a clip that never starts
+note_line() { clear_board; printf "%s [%d/%d] %-8s %s\n" "$1" $i $total "$rel" "$2"; }
+fail() { nfail=$((nfail + 1)); failed+=("$rel"); note_line "✗" "$INFO  FAILED ($1)"; }
+
+# ---- main loop ----
+i=0
+for f in "${files[@]}"; do
+  i=$((i + 1))
+  rel=${f#$SRC/}
+  INFO=""
+
+  classify "$f" || { fail "couldn't read header"; continue; }
+  if { [[ $LOG == none ]] && (( ! FCC )) } || (( FCC_ONLY && ! FCC )); then
+    nother=$((nother + 1))
+    continue
+  fi
+  probe "$f" || { fail "couldn't read video"; continue; }
+  (( FCC )) && app="FC Camera" || app="other app"
+  case $LOG in
+    log1) kind=lut label="Apple Log" lut=$LUT1 ;;
+    log2) kind=lut label="Apple Log 2" lut=$LUT2 ;;
+    none) kind=copy label="not log" lut="" ;;
+    *)    fail "unknown log format"; continue ;;
+  esac
+  INFO=$(printf "%-9s %-6s %8s  %-9s  %-11s" "${W}x${H}" "$VCODEC" "$(human_size $(stat -f %z "$f"))" "$app" "$label")
+
+  if [[ $kind == lut ]]; then out="$DST/${rel:r}.mov"; else out="$DST/$rel"; fi
+  if [[ -n ${SEEN[$out]:-} ]]; then fail "same output name as ${SEEN[$out]}"; continue; fi
+  SEEN[$out]=$rel
+  if [[ -e $out && $OVERWRITE -eq 0 ]]; then
+    nskip=$((nskip + 1)); note_line "–" "$INFO  skipped (exists)"
+    continue
+  fi
+  if [[ $kind == lut && -z $lut ]]; then fail "no $label LUT found, see README"; continue; fi
+
+  if (( DRY_RUN )); then
+    [[ $kind == lut ]] && act="apply LUT" || act="copy"
+    note_line " " "$INFO  $act -> $out"
+    continue
+  fi
+  if ! mkdir -p "${out:h}" || [[ -d $out ]]; then fail "can't write to dest"; continue; fi
+
+  # wait for a free slot, refreshing the display
+  while (( ${#A_PID} >= JOBS )); do refresh; (( ${#A_PID} >= JOBS )) && sleep 0.3; done
+
+  A_NAME[$i]=$rel A_INFO[$i]=$INFO A_OUT[$i]=$out A_DUR[$i]=$DUR A_KIND[$i]=$kind
+  if [[ $kind == lut ]]; then convert_bg "$f" "$out" $LOG "$STATE_DIR/$i" &
+  else copy_bg "$f" "$out" "$STATE_DIR/$i" & fi
+  bgpid=$!   # zsh does not expand $! directly in a subscript assignment
+  A_PID[$i]=$bgpid
+  (( TTY )) || note_line " " "$INFO  $kind started"
+done
+
+while (( ${#A_PID} )); do refresh; (( ${#A_PID} )) && sleep 0.3; done
+clear_board
+
+if (( DRY_RUN )); then print "Dry run: nothing written. $nother clip(s) ignored."
+else print "Finished: $nlut converted, $ncopy copied, $nskip skipped, $nother ignored, $nfail failed (of $total)."; fi
+if (( nfail )); then
+  print "Failed:"; printf "  %s\n" "${failed[@]}"
+  exit 1
+fi
+exit 0
