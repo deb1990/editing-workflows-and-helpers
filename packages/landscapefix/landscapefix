@@ -1,0 +1,357 @@
+#!/bin/zsh
+# landscapefix — batch-fix the orientation of video clips so they play in landscape, without re-encoding.
+
+set -u
+VERSION=1.0.0
+PROG=${0:t}
+
+JOBS=1
+ROTATE=""
+RECURSIVE=0
+OVERWRITE=0
+DRY_RUN=0
+
+usage() {
+  cat <<EOF
+$PROG $VERSION — batch-fix clip orientation so everything plays in landscape
+
+Usage:
+  $PROG -i <src_folder> -o <dest_folder> [options]
+
+Copies each MP4/MOV/M4V clip to the output folder and corrects its rotation flag.
+Nothing is re-encoded: quality, bitrate, audio and gyro data stay the same,
+and the original clips are never modified.
+
+Required:
+  -i, --src <folder>       folder with the original clips
+  -o, --dest <folder>      folder to write landscape clips to
+
+Options:
+  -r, --recursive          include subfolders (structure is kept in dest)
+      --rotate <deg>       force the rotation flag to 90 | 180 | 270 (clockwise, relative
+                           to the stored picture) for every clip
+  -j, --jobs <n>           clips to copy in parallel       (default: $JOBS)
+  -f, --overwrite          redo clips that already exist in dest
+  -n, --dry-run            show what would be done, don't write anything
+  -h, --help               show this help
+  -v, --version            show version
+
+Examples:
+  $PROG -i ~/Footage/Sony -o ~/Footage/SonyL
+  $PROG --src ~/Footage/UpsideDown --dest ~/Footage/Fixed --rotate 180
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+# ---- parse args ----
+zparseopts -D -E -F -- \
+  i:=o_i -src:=o_i \
+  o:=o_o -dest:=o_o \
+  -rotate:=o_rot \
+  j:=o_j -jobs:=o_j \
+  r=o_r -recursive=o_r \
+  f=o_f -overwrite=o_f \
+  n=o_n -dry-run=o_n \
+  h=o_h -help=o_h \
+  v=o_v -version=o_v \
+  2>/dev/null || { usage >&2; exit 2; }
+
+(( ${#o_h} )) && { usage; exit 0; }
+(( ${#o_v} )) && { echo "$PROG $VERSION"; exit 0; }
+(( ${#o_rot} )) && ROTATE=${o_rot[-1]#=}
+(( ${#o_j} )) && JOBS=${o_j[-1]#=}
+(( ${#o_r} )) && RECURSIVE=1
+(( ${#o_f} )) && OVERWRITE=1
+(( ${#o_n} )) && DRY_RUN=1
+[[ ${1:-} == "--" ]] && shift
+
+(( $# == 0 )) || die "unexpected argument: $1 (use -i/--src and -o/--dest)"
+(( ${#o_i} )) || die "missing -i/--src <folder> (see --help)"
+(( ${#o_o} )) || die "missing -o/--dest <folder> (see --help)"
+SRC=${o_i[-1]#=}
+DST=${o_o[-1]#=}
+
+# ---- validate ----
+[[ $JOBS =~ '^[1-9][0-9]*$' ]] || die "jobs must be a positive integer (got '$JOBS')"
+[[ -z $ROTATE || $ROTATE == (90|180|270) ]] || die "rotate must be 90, 180 or 270 (got '$ROTATE')"
+[[ -n $SRC && -d $SRC ]] || die "source folder not found: $SRC"
+[[ -n $DST ]] || die "dest folder is empty"
+SRC=${SRC:A}
+DST=${DST:A}
+command -v ffprobe >/dev/null || die "ffprobe not found (brew install ffmpeg)"
+command -v perl >/dev/null    || die "perl not found"
+
+# Never let outputs land on top of originals: src and dest must not contain each other
+inside() {  # is $1 the same as, or inside, $2?
+  local p=$1
+  while [[ $p != / ]]; do
+    [[ $p -ef $2 ]] && return 0
+    p=${p:h}
+  done
+  return 1
+}
+inside "$DST" "$SRC" && die "dest must not be the source folder or inside it"
+inside "$SRC" "$DST" && die "source must not be inside the dest folder"
+
+setopt nullglob nocaseglob
+if (( RECURSIVE )); then
+  files=("$SRC"/**/*.(mp4|mov|m4v)(.oL))   # regular files, smallest first
+else
+  files=("$SRC"/*.(mp4|mov|m4v)(.oL))
+fi
+total=${#files[@]}
+(( total )) || die "no MP4/MOV/M4V files in $SRC"
+
+echo "Rotate: ${ROTATE:-auto} | Recursive: $RECURSIVE | Jobs: $JOBS | Files: $total"
+(( DRY_RUN )) || mkdir -p "$DST" || die "cannot create $DST"
+
+# ---- helpers ----
+human_size() {  # bytes -> "1.2 GB"
+  local b=$1
+  if   (( b >= 1073741824 )); then printf "%.1f GB" $(( b / 1073741824.0 ))
+  elif (( b >= 1048576 ));    then printf "%.0f MB" $(( b / 1048576.0 ))
+  else printf "%d KB" $(( b / 1024 )); fi
+}
+fmt_time() {  # seconds -> "1m05s"
+  local t=${1%.*}; t=${t:-0}
+  (( t >= 60 )) && printf "%dm%02ds" $((t/60)) $((t%60)) || printf "%ds" $t
+}
+bar() {  # pct -> [#####-----]
+  local n=$(( ${1%.*} / 5 ))
+  (( n > 20 )) && n=20
+  local H="####################" D="--------------------"
+  print -rn -- "[${H[1,n]}${D[1,20-n]}]"
+}
+
+# probe one clip: sets W H CW (stored size, clockwise rotation flag); fails if unreadable
+probe() {
+  local line r=0
+  W=0 H=0 CW=0
+  while IFS= read -r line; do
+    case $line in
+      width=<->)  W=${line#*=} ;;
+      height=<->) H=${line#*=} ;;
+      rotation=*) r=${${line#*=}%.*} ;;
+    esac
+  done < <(ffprobe -v error -select_streams v:0 \
+    -show_entries stream=width,height:stream_side_data=rotation -of default=nw=1 "$1" 2>/dev/null)
+  (( W > 0 && H > 0 )) || return 1
+  [[ $r =~ '^-?[0-9]+$' ]] || return 1
+  CW=$(( ((-r) % 360 + 360) % 360 ))   # ffprobe reports counter-clockwise
+  (( CW % 90 == 0 ))
+}
+
+# would stored size $1x$2 play in landscape with clockwise flag $3?
+plays_landscape() {
+  if (( $3 == 90 || $3 == 270 )); then (( $2 >= $1 )); else (( $1 >= $2 )); fi
+}
+
+# set_flag <file> <deg>: overwrite the 36-byte rotation matrix of the first video track, in place
+set_flag() {
+  perl -e '
+    use strict; use warnings;
+    my ($file, $deg) = @ARGV;
+    open(my $fh, "+<:raw", $file) or die "open: $!\n";
+    my $end = -s $fh;
+
+    sub rd { my ($off, $n) = @_; my $b = ""; seek($fh, $off, 0);
+             my $got = read($fh, $b, $n); die "short read\n" unless defined $got && $got == $n; $b }
+    # list child atoms in [pos, end): [type, payload offset, atom end]
+    sub atoms {
+      my ($pos, $end) = @_; my @out;
+      while ($pos + 8 <= $end) {
+        my ($size, $type) = unpack("N a4", rd($pos, 8)); my $hdr = 8;
+        if ($size == 1)    { $size = unpack("Q>", rd($pos + 8, 8)); $hdr = 16 }
+        elsif ($size == 0) { $size = $end - $pos }
+        last if $size < $hdr || $pos + $size > $end;
+        push @out, [$type, $pos + $hdr, $pos + $size];
+        $pos += $size;
+      }
+      @out
+    }
+    sub find { my ($t, @a) = @_; grep { $_->[0] eq $t } @a }
+
+    my ($moov) = find("moov", atoms(0, $end)) or die "no moov atom\n";
+    for my $trak (find("trak", atoms($moov->[1], $moov->[2]))) {
+      my @kids = atoms($trak->[1], $trak->[2]);
+      my ($tkhd) = find("tkhd", @kids) or next;
+      my ($mdia) = find("mdia", @kids) or next;
+      my ($hdlr) = find("hdlr", atoms($mdia->[1], $mdia->[2])) or next;
+      next unless rd($hdlr->[1] + 8, 4) eq "vide";
+      my $ver = unpack("C", rd($tkhd->[1], 1));
+      my $off = $tkhd->[1] + ($ver == 1 ? 52 : 40);
+      die "bad tkhd\n" if $off + 44 > $tkhd->[2];
+      my ($w, $h) = unpack("N N", rd($off + 36, 8));   # 16.16 fixed point
+      my $one = 0x10000;
+      my %m = (0   => [ $one, 0, 0,  $one, 0,  0  ],
+               90  => [ 0, $one, -$one, 0, $h, 0  ],
+               180 => [-$one, 0, 0, -$one, $w, $h ],
+               270 => [ 0, -$one, $one, 0, 0,  $w ]);
+      my ($a, $b, $c, $d, $x, $y) = @{ $m{$deg} };
+      my $buf = pack("N9", map { $_ & 0xFFFFFFFF } $a, $b, 0, $c, $d, 0, $x, $y, 0x40000000);
+      seek($fh, $off, 0); print {$fh} $buf or die "write: $!\n";
+      close($fh) or die "close: $!\n";
+      exit 0;
+    }
+    die "no video track\n";
+  ' "$1" "$2" 2>/dev/null
+}
+
+# ---- process one clip in the background; reports the result via a state file ----
+process_bg() {
+  local f=$1 out=$2 target=$3 st=$4 part="$2.part" t0=$SECONDS why="" w=$W h=$H cw=$CW
+  rm -f "$part"
+  # APFS clone when possible (instant, no extra space), normal copy otherwise
+  if ! cp -cp "$f" "$part" 2>/dev/null && { rm -f "$part"; ! cp -p "$f" "$part" 2>/dev/null; }; then
+    why="copy failed"
+  else
+    chflags nouchg "$part" 2>/dev/null; chmod u+w "$part"
+    if (( target != cw )) && ! set_flag "$part" $target; then
+      why="couldn't write rotation flag"
+    elif [[ $(stat -f %z "$f") != $(stat -f %z "$part") ]]; then
+      why="size mismatch after copy"
+    elif ! probe "$part" || (( W != w || H != h || CW != target )); then
+      why="verification failed"
+    else
+      touch -r "$f" "$part"
+      mv -f "$part" "$out" || why="couldn't move into place"
+    fi
+  fi
+  if [[ -z $why ]]; then
+    print -r -- "done $(( SECONDS - t0 ))" > "$st"
+  else
+    rm -f "$part"
+    print -r -- "failed $why" > "$st"
+  fi
+}
+
+STATE_DIR=$(mktemp -d -t landscapefix) || die "cannot create temp folder"
+typeset -A A_NAME A_INFO A_PID A_OUT A_SIZE A_KIND   # active jobs, keyed by index
+
+interrupted() {
+  local k kids
+  trap '' INT TERM
+  for k in ${(k)A_PID}; do
+    kids=($(pgrep -P ${A_PID[$k]}))   # look up children before they are orphaned
+    kill ${A_PID[$k]} $kids 2>/dev/null
+  done
+  wait 2>/dev/null
+  for k in ${(k)A_OUT}; do rm -f "${A_OUT[$k]}.part"; done
+  print; print "Interrupted."
+  exit 130
+}
+trap 'rm -rf "$STATE_DIR"' EXIT
+trap interrupted INT TERM
+
+TTY=0; [[ -t 1 ]] && TTY=1
+drawn=0 nfix=0 ncopy=0 nfail=0 nskip=0 nleft=0
+failed=() notfixed=()
+
+clear_board() { (( TTY && drawn )) && printf '\e[%dA\e[J' $drawn; drawn=0; }
+
+# check finished jobs, print their final line, redraw live board
+refresh() {
+  local k state a cur pct
+  clear_board
+  for k in ${(k)A_PID}; do
+    kill -0 ${A_PID[$k]} 2>/dev/null && continue
+    wait ${A_PID[$k]} 2>/dev/null
+    state="" a=""
+    [[ -r $STATE_DIR/$k ]] && read -r state a < "$STATE_DIR/$k"
+    if [[ $state == done ]]; then
+      if [[ ${A_KIND[$k]} == copy ]]; then ncopy=$((ncopy + 1)); else nfix=$((nfix + 1)); fi
+      printf "✓ [%d/%d] %-8s %s  done in %s\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "$(fmt_time $a)"
+    else
+      nfail=$((nfail + 1)); failed+=("${A_NAME[$k]}")
+      printf "✗ [%d/%d] %-8s %s  FAILED (%s)\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "${a:-unknown error}"
+    fi
+    unset "A_PID[$k]" "A_NAME[$k]" "A_INFO[$k]" "A_OUT[$k]" "A_SIZE[$k]" "A_KIND[$k]"
+  done
+  (( TTY )) || return 0
+  for k in ${(onk)A_PID}; do
+    cur=$(stat -f %z "${A_OUT[$k]}.part" 2>/dev/null)
+    pct=$(( ${A_SIZE[$k]} > 0 ? 100.0 * ${cur:-0} / ${A_SIZE[$k]} : 0.0 ))
+    printf "  [%d/%d] %-8s %s  %s %5.1f%%\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "$(bar $pct)" $pct
+    drawn=$((drawn + 1))
+  done
+  printf "  Overall: %d fixed, %d already OK, %d failed, %d skipped, %d copying, %d left\n" \
+    $nfix $ncopy $nfail $(( nskip + nleft )) ${#A_PID} \
+    $(( total - nfix - ncopy - nfail - nskip - nleft - ${#A_PID} ))
+  drawn=$((drawn + 1))
+}
+
+# ---- main loop ----
+i=0
+for f in "${files[@]}"; do
+  i=$((i + 1))
+  rel=${f#$SRC/}
+  out="$DST/$rel"
+  size=$(stat -f %z "$f")
+
+  if ! probe "$f"; then
+    clear_board; nfail=$((nfail + 1)); failed+=("$rel")
+    printf "✗ [%d/%d] %-8s FAILED (couldn't read size/rotation)\n" $i $total "$rel"
+    continue
+  fi
+  INFO=$(printf "%-9s %4s %8s" "${W}x${H}" "${CW}°" "$(human_size $size)")
+
+  if [[ -e $out && $OVERWRITE -eq 0 ]]; then
+    clear_board; nskip=$((nskip + 1))
+    printf "– [%d/%d] %-8s %s  skipped (exists)\n" $i $total "$rel" "$INFO"
+    continue
+  fi
+
+  # decide the target rotation flag
+  if [[ -n $ROTATE ]]; then
+    target=$ROTATE
+  elif (( W >= H )); then
+    target=0
+  else
+    target=$CW
+  fi
+  if ! plays_landscape $W $H $target; then
+    clear_board; nleft=$((nleft + 1)); notfixed+=("$rel")
+    if [[ -n $ROTATE ]]; then why="--rotate $ROTATE would make it portrait"
+    else why="portrait picture: needs --rotate 90/270, or a crop"; fi
+    printf "– [%d/%d] %-8s %s  skipped (%s)\n" $i $total "$rel" "$INFO" "$why"
+    continue
+  fi
+  if (( target == CW )); then kind=copy; INFO+="  already OK"
+  else kind=fix; INFO+="  ${CW}° -> ${target}°"; fi
+
+  if (( DRY_RUN )); then
+    printf "  [%d/%d] %-8s %s  -> %s\n" $i $total "$rel" "$INFO" "$out"
+    continue
+  fi
+
+  if ! mkdir -p "${out:h}" || [[ -d $out ]]; then
+    clear_board; nfail=$((nfail + 1)); failed+=("$rel")
+    printf "✗ [%d/%d] %-8s %s  FAILED (can't write to dest)\n" $i $total "$rel" "$INFO"
+    continue
+  fi
+
+  # wait for a free slot, refreshing the display
+  while (( ${#A_PID} >= JOBS )); do refresh; (( ${#A_PID} >= JOBS )) && sleep 0.1; done
+
+  A_NAME[$i]=$rel A_INFO[$i]=$INFO A_OUT[$i]=$out A_SIZE[$i]=$size A_KIND[$i]=$kind
+  process_bg "$f" "$out" $target "$STATE_DIR/$i" &
+  bgpid=$!   # zsh does not expand $! directly in a subscript assignment
+  A_PID[$i]=$bgpid
+  (( TTY )) || printf "  [%d/%d] %-8s %s  copying\n" $i $total "$rel" "$INFO"
+done
+
+while (( ${#A_PID} )); do refresh; (( ${#A_PID} )) && sleep 0.1; done
+clear_board
+
+if (( ! DRY_RUN )); then
+  print "Finished: $nfix fixed, $ncopy already OK (copied), $((nskip + nleft)) skipped, $nfail failed (of $total)."
+fi
+if (( nleft )); then
+  print "Not landscape, not copied:"; printf "  %s\n" "${notfixed[@]}"
+fi
+if (( nfail )); then
+  print "Failed:"; printf "  %s\n" "${failed[@]}"
+  exit 1
+fi
+exit 0

@@ -7,6 +7,7 @@ A collection of small tools and scripts for video/photo editing workflows.
 | Package | Description |
 |---|---|
 | [gyrobatch](packages/gyrobatch) | Batch-stabilise video clips with Gyroflow using camera gyro data (free alternative to Sony Catalyst) |
+| [landscapefix](packages/landscapefix) | Batch-fix clip orientation so everything plays in landscape, without re-encoding |
 
 ## Scripts
 
