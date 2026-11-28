@@ -4,14 +4,14 @@ Tools, skills, and synthesis pipelines for Debarshi's **Hop On** travel document
 
 ## Contents
 
-### 1. `scripts/`
+### 1. `scripts/hop-on-voice/` (this folder)
 - **`create_voice_profile.py`**: Registers a persistent replicated voice profile using `google-genai` SDK and Gemini 3.8 Flash TTS. Takes reference and consent WAV audio files and outputs a persistent `voice_id` (stored for 1 year with automatic renewal on use).
 - **`gemini_voice_synth.py`**: CLI synthesis tool with paragraph chunking, speech metadata style anchoring, non-conflicting auto-numbering file exports, and direct WAV stitching.
 
-### 2. `.agents/skills/` (Antigravity Auto-Discovery)
+### 2. [`.agents/skills/`](../../.agents/skills) at the repo root (Antigravity Auto-Discovery)
 - **`hopon-scriptwriter`**: Authentically crafts spoken voiceover scripts in Debarshi's signature Kolkata Banglish style (pure spoken narration text, zero visual/production tags).
 
-> **Note**: Placed inside `.agents/skills/` so `agy` (Google Antigravity) automatically discovers and registers it. This package lives in the [editing-workflows-and-helpers](../../README.md) monorepo, so open **this folder** (`packages/hop-on-voice-and-script`) in `agy` for the skills to be picked up. Run the commands below from this folder too.
+> **Note**: The skills live in `.agents/skills/` at the root of the [editing-workflows-and-helpers](../../README.md) repo, so `agy` (Google Antigravity) automatically discovers them when you open the repo. Run the commands below from the repo root.
 
 ## End-to-End Workflow
 
@@ -49,7 +49,7 @@ You only need to run this **once per year** (Google renews the 1-year expiration
 
 2. **Register Profile**:
    ```bash
-   python3 scripts/create_voice_profile.py \
+   python3 scripts/hop-on-voice/create_voice_profile.py \
      --reference reference.wav \
      --consent consent.wav \
      --display-name "Debarshi Voice Profile"
@@ -65,7 +65,7 @@ You only need to run this **once per year** (Google renews the 1-year expiration
 
 1. **Run Synthesis Pipeline**:
    ```bash
-   python3 scripts/gemini_voice_synth.py \
+   python3 scripts/hop-on-voice/gemini_voice_synth.py \
      --voice-id "voice_xxxxxxxxxxxx" \
      --file path/to/script.txt \
      --output path/to/narration.wav
