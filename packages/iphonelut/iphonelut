@@ -1,12 +1,15 @@
 #!/bin/zsh
-# iphonelut — find iPhone log / Final Cut Camera clips and apply Apple's official Log to Rec.709 LUT.
+# iphonelut — normalise iPhone Apple Log and HLG (HDR) clips to Rec.709 the way Apple does.
 
 set -u
-VERSION=1.0.0
+VERSION=1.1.0
 PROG=${0:t}
+HERE=${0:A:h}   # real folder, even when run through the symlink
 
 LUT1=""
 LUT2=""
+LUTH=""
+HLG=convert
 CODEC=auto
 JOBS=1
 RECURSIVE=0
@@ -16,14 +19,15 @@ DRY_RUN=0
 
 usage() {
   cat <<EOF
-$PROG $VERSION — apply Apple's official Log to Rec.709 LUT to iPhone clips
+$PROG $VERSION — normalise iPhone Apple Log and HLG (HDR) clips to Rec.709
 
 Usage:
   $PROG -i <src_folder> -o <dest_folder> [options]
 
 Picks clips by their metadata:
   Apple Log / Apple Log 2 (any camera app)   matching LUT applied, saved as Rec.709
-  Final Cut Camera, not log                  copied unchanged
+  HLG / Dolby Vision (any camera app)        Apple's HLG to Rec.709 conversion
+  Final Cut Camera, neither                  copied unchanged
   anything else                              ignored
 Original clips are never modified.
 
@@ -38,6 +42,8 @@ Options:
                            auto: ProRes stays ProRes, everything else becomes H.265
       --lut <file>         .cube for Apple Log             (default: Apple's, found on this Mac)
       --lut2 <file>        .cube for Apple Log 2           (default: Apple's, from Final Cut Pro)
+      --hlg <mode>         convert | copy | ignore         (default: $HLG)
+      --lut-hlg <file>     .cube for HLG                   (default: made from macOS's own conversion)
   -j, --jobs <n>           clips to convert in parallel    (default: $JOBS)
   -f, --overwrite          redo clips that already exist in dest
   -n, --dry-run            show what would be done, don't write anything
@@ -59,6 +65,8 @@ zparseopts -D -E -F -- \
   c:=o_c -codec:=o_c \
   -lut:=o_l1 \
   -lut2:=o_l2 \
+  -lut-hlg:=o_lh \
+  -hlg:=o_hlg \
   -fcc-only=o_fcc \
   j:=o_j -jobs:=o_j \
   r=o_r -recursive=o_r \
@@ -73,6 +81,8 @@ zparseopts -D -E -F -- \
 (( ${#o_c} )) && CODEC=${${o_c[-1]#=}:l}
 (( ${#o_l1} )) && LUT1=${o_l1[-1]#=}
 (( ${#o_l2} )) && LUT2=${o_l2[-1]#=}
+(( ${#o_lh} )) && LUTH=${o_lh[-1]#=}
+(( ${#o_hlg} )) && HLG=${${o_hlg[-1]#=}:l}
 (( ${#o_j} )) && JOBS=${o_j[-1]#=}
 (( ${#o_fcc} )) && FCC_ONLY=1
 (( ${#o_r} )) && RECURSIVE=1
@@ -96,6 +106,8 @@ case $CODEC in
 esac
 [[ -n $SRC && -d $SRC ]] || die "source folder not found: $SRC"
 [[ -n $DST ]] || die "dest folder is empty"
+[[ $HLG == (convert|copy|ignore) ]] || die "unknown hlg mode '$HLG' (use convert, copy or ignore)"
+[[ -z $LUTH || -f $LUTH ]] || die "LUT not found: $LUTH"
 [[ -z $LUT1 || -f $LUT1 ]] || die "LUT not found: $LUT1"
 [[ -z $LUT2 || -f $LUT2 ]] || die "LUT not found: $LUT2"
 SRC=${SRC:A}
@@ -160,7 +172,7 @@ prepare_lut() {
 
 echo "LUT (Apple Log):   ${LUT1:-not found}"
 echo "LUT (Apple Log 2): ${LUT2:-not found}"
-echo "Codec: $CODEC | Recursive: $RECURSIVE | Jobs: $JOBS | Files: $total"
+echo "HLG: $HLG${LUTH:+ ($LUTH)} | Codec: $CODEC | Recursive: $RECURSIVE | Jobs: $JOBS | Files: $total"
 (( DRY_RUN )) || mkdir -p "$DST" || die "cannot create $DST"
 
 # ---- helpers ----
@@ -179,6 +191,20 @@ bar() {  # pct -> [#####-----]
   (( n > 20 )) && n=20
   local H="####################" D="--------------------"
   print -rn -- "[${H[1,n]}${D[1,20-n]}]"
+}
+
+# HLG has no official Apple .cube, so sample macOS's own conversion into one (cached per macOS version)
+prepare_hlg() {
+  [[ -s $STATE_DIR/hlg.cube ]] && return 0
+  if [[ -n $LUTH ]]; then cp "$LUTH" "$STATE_DIR/hlg.cube"; return; fi
+  local cache="$HOME/Library/Caches/iphonelut/hlg-macos$(sw_vers -productVersion).cube"
+  if [[ ! -s $cache ]]; then
+    swiftc -O "$HERE/hlg2rec709.swift" -o "$STATE_DIR/hlg2rec709" 2>/dev/null &&
+      "$STATE_DIR/hlg2rec709" "$STATE_DIR/new.cube" 2>/dev/null &&
+      (( $(wc -l < "$STATE_DIR/new.cube") == 274626 )) &&
+      mkdir -p "${cache:h}" && mv "$STATE_DIR/new.cube" "$cache" || return 1
+  fi
+  cp "$cache" "$STATE_DIR/hlg.cube"
 }
 
 # classify one clip from its header: sets LOG (log1|log2|other|none) and FCC (0|1)
@@ -202,7 +228,7 @@ classify() {
                : $2 eq "com.apple.apple-wide-gamut.apple-log" ? "log2" : "other";
           last;
         }
-        print "$log ", ($m =~ /Final Cut Camera/ ? 1 : 0); exit 0;
+        print "$log ", ($m =~ /com\.apple\.FinalCutApp\.companion|Final Cut Camera/ ? 1 : 0); exit 0;
       }
       $pos += $size;
     }
@@ -211,20 +237,22 @@ classify() {
   LOG=${res% *} FCC=${res#* }
 }
 
-# probe one clip: sets W H VCODEC BR(bits/s) FPS DUR(seconds)
+# probe one clip: sets W H VCODEC BR(bits/s) FPS DUR(seconds) TRC DOVI
 probe() {
   local line
-  W=0 H=0 VCODEC="" BR=0 FPS=30 DUR=0
+  W=0 H=0 VCODEC="" BR=0 FPS=30 DUR=0 TRC="" DOVI=0
   while IFS= read -r line; do
     case $line in
       codec_name=*)  VCODEC=${line#*=} ;;
       width=<->)     W=${line#*=} ;;
       height=<->)    H=${line#*=} ;;
+      color_transfer=*) TRC=${line#*=} ;;
+      dv_profile=*)  DOVI=1 ;;
       bit_rate=<->)  BR=${line#*=} ;;
       avg_frame_rate=[1-9]*/[1-9]*) FPS=$(( ${${line#*=}%/*}.0 / ${line#*/} )) ;;
     esac
   done < <(ffprobe -v error -select_streams v:0 \
-    -show_entries stream=codec_name,width,height,bit_rate,avg_frame_rate -of default=nw=1 "$1" 2>/dev/null)
+    -show_entries stream=codec_name,width,height,bit_rate,avg_frame_rate,color_transfer:stream_side_data=dv_profile -of default=nw=1 "$1" 2>/dev/null)
   DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null)
   [[ $DUR =~ '^[0-9.]+$' ]] || DUR=0
   (( W > 0 && H > 0 && DUR > 0 ))
@@ -260,12 +288,13 @@ convert_bg() {
     else amap+=(-map 0:$idx); fi
   done < <(ffprobe -v error -select_streams a -show_entries stream=index,codec_name -of csv=p=0 "$f" 2>/dev/null)
 
-  # Apple Log is BT.2020 YCbCr; the LUT works on full-range RGB and outputs Rec.709
+  # Apple Log and HLG are BT.2020 YCbCr; the LUTs work on full-range RGB and output Rec.709
   local sws="flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"
   local vf="setparams=colorspace=bt2020nc,scale=in_color_matrix=bt2020:out_range=pc:$sws,format=gbrp16le"
   vf+=",lut3d=file=$STATE_DIR/$log.cube:interp=tetrahedral"
   vf+=",scale=out_color_matrix=bt709:out_range=tv:$sws,format=$pixfmt"
   vf+=",setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+  vf+=",sidedata=mode=delete:type=AMBIENT_VIEWING_ENVIRONMENT"   # HDR-only hint
 
   if ! ffmpeg -nostdin -v error -y -progress "$st.progress" -i "$f" \
       -map 0:v:0 "${amap[@]}" -vf "$vf" "${venc[@]}" -c:a copy -fps_mode passthrough \
@@ -287,7 +316,7 @@ convert_bg() {
   fi
 }
 
-# ---- copy a non-log Final Cut Camera clip unchanged (APFS clone when possible) ----
+# ---- copy a clip unchanged (APFS clone when possible) ----
 copy_bg() {
   local f=$1 out=$2 st=$3 part="$2.part" t0=$SECONDS
   rm -f "$part"
@@ -350,7 +379,7 @@ refresh() {
     printf "  [%d/%d] %-8s %s  %s %5.1f%%\n" $k $total "${A_NAME[$k]}" "${A_INFO[$k]}" "$(bar $pct)" $pct
     drawn=$((drawn + 1))
   done
-  printf "  Overall: %d converted, %d copied, %d failed, %d skipped, %d not iPhone log/FCC, %d running, %d left\n" \
+  printf "  Overall: %d converted, %d copied, %d failed, %d skipped, %d ignored, %d running, %d left\n" \
     $nlut $ncopy $nfail $nskip $nother ${#A_PID} \
     $(( total - nlut - ncopy - nfail - nskip - nother - ${#A_PID} ))
   drawn=$((drawn + 1))
@@ -368,16 +397,21 @@ for f in "${files[@]}"; do
   INFO=""
 
   classify "$f" || { fail "couldn't read header"; continue; }
-  if { [[ $LOG == none ]] && (( ! FCC )) } || (( FCC_ONLY && ! FCC )); then
+  (( FCC_ONLY && ! FCC )) && { nother=$((nother + 1)); continue; }
+  probe "$f" || { fail "couldn't read video"; continue; }
+  [[ $LOG == none && $TRC == arib-std-b67 ]] && LOG=hlg
+  if { [[ $LOG == none ]] && (( ! FCC )) } || [[ $LOG == hlg && $HLG == ignore ]]; then
     nother=$((nother + 1))
     continue
   fi
-  probe "$f" || { fail "couldn't read video"; continue; }
   (( FCC )) && app="FC Camera" || app="other app"
   case $LOG in
     log1) kind=lut label="Apple Log" lut=$LUT1 ;;
     log2) kind=lut label="Apple Log 2" lut=$LUT2 ;;
-    none) kind=copy label="not log" lut="" ;;
+    hlg)  kind=lut label="HLG" lut=hlg
+          (( DOVI )) && label="HLG + DV"
+          [[ $HLG == copy ]] && kind=copy ;;
+    none) kind=copy label="SDR/other" lut="" ;;
     *)    fail "unknown log format"; continue ;;
   esac
   INFO=$(printf "%-9s %-6s %8s  %-9s  %-11s" "${W}x${H}" "$VCODEC" "$(human_size $(stat -f %z "$f"))" "$app" "$label")
@@ -392,9 +426,12 @@ for f in "${files[@]}"; do
   if [[ $kind == lut && -z $lut ]]; then fail "no $label LUT found, see README"; continue; fi
 
   if (( DRY_RUN )); then
-    [[ $kind == lut ]] && act="apply LUT" || act="copy"
+    [[ $kind == lut ]] && act="to Rec.709" || act="copy"
     note_line " " "$INFO  $act -> $out"
     continue
+  fi
+  if [[ $kind == lut && $LOG == hlg ]] && ! prepare_hlg; then
+    fail "couldn't make the HLG LUT (needs Xcode tools: xcode-select --install)"; continue
   fi
   if ! mkdir -p "${out:h}" || [[ -d $out ]]; then fail "can't write to dest"; continue; fi
 

@@ -9,12 +9,14 @@ A collection of small tools and scripts for video/photo editing workflows.
 | **Sony** | Stabilise | [gyrobatch](packages/gyrobatch) |
 | | Cut by shake and remove jerky parts? | none yet |
 | | Fix rotation | [landscapefix](packages/landscapefix) |
-| **iPhone** | Apply LUT | [iphonelut](packages/iphonelut) |
+| **iPhone** | Apply LUT / normalise to Rec.709 (Log and HLG) | [iphonelut](packages/iphonelut) |
 | | Cut by shake and remove jerky parts? | none yet |
 | | Fix rotation | [landscapefix](packages/landscapefix) (run before `iphonelut`, which bakes rotation in) |
 | **Drone + GoPro** | Cut by shake and remove jerky parts? | none yet |
 
 `landscapefix` fixes wrong rotation flags. Clips that end up upside down need `--rotate 180`, and turns mid-clip aren't handled yet ([TODO](packages/landscapefix/TODO.md)).
+
+`iphonelut`: converted HLG clips look sharper than log ([TODO](packages/iphonelut/TODO.md)).
 
 ## Packages
 
@@ -22,7 +24,7 @@ A collection of small tools and scripts for video/photo editing workflows.
 |---|---|
 | [gyrobatch](packages/gyrobatch) | Batch-stabilise video clips with Gyroflow using camera gyro data (free alternative to Sony Catalyst) |
 | [landscapefix](packages/landscapefix) | Batch-fix clip orientation so everything plays in landscape, without re-encoding |
-| [iphonelut](packages/iphonelut) | Find iPhone Apple Log / Final Cut Camera clips and apply Apple's official Log to Rec.709 LUT |
+| [iphonelut](packages/iphonelut) | Normalise iPhone Apple Log and HLG (HDR) clips to Rec.709 |
 
 ## Scripts
 
