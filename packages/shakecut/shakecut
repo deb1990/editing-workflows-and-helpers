@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""shakecut — cut the shaky bits out of video clips, without re-encoding."""
+
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:
+    sys.exit(f"shakecut: needs OpenCV and NumPy: {sys.executable} -m pip install opencv-python numpy")
+
+VERSION = "1.0.0"
+ANALYSIS = 1                      # bump when analyse() changes, so old cached results aren't used
+HERE = Path(__file__).resolve().parent
+CACHE = Path.home() / "Library/Caches/shakecut"
+EXTS = {".mp4", ".mov", ".m4v"}
+TAG = "shakecut.source"           # extended attribute that marks files this tool made
+TTY = sys.stdout.isatty()
+
+stop = threading.Event()
+lock = threading.Lock()
+children = set()
+
+
+class Fail(Exception):
+    pass
+
+
+def die(msg):
+    sys.exit(f"shakecut: {msg}")
+
+
+# ---- child processes (tracked, so Ctrl-C can stop them) ----
+def spawn(cmd, **kw):
+    if stop.is_set():
+        raise Fail("interrupted")
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, **kw)
+    with lock:
+        children.add(p)
+    return p
+
+
+def run(cmd):
+    p = spawn([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = p.communicate()
+    finally:
+        with lock:
+            children.discard(p)
+    return p.returncode, out.decode(errors="replace"), err.decode(errors="replace").strip()
+
+
+def probe(f):
+    rc, out, _ = run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", f])
+    try:
+        d = json.loads(out)
+        v = [s for s in d["streams"] if s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")][0]
+        num, den = v["avg_frame_rate"].split("/")
+        return dict(w=int(v["width"]), h=int(v["height"]), fps=float(num) / float(den), index=v["index"],
+                    dur=float(v.get("duration") or d["format"]["duration"]),
+                    audio=sum(s["codec_type"] == "audio" for s in d["streams"]))
+    except (ValueError, KeyError, IndexError, ZeroDivisionError):
+        raise Fail("couldn't read video")
+
+
+# ---- 1. measure camera movement ----
+GX, GY = 16, 9                    # tracking points are spread over this grid
+
+
+def features(g):
+    """Up to 3 corners per grid cell, so a detailed object can't take all the points."""
+    h, w = g.shape
+    e = cv2.cornerMinEigenVal(g, 5)
+    ch, cw, floor = h // GY, w // GX, max(1e-5, e.max() * 1e-4)
+    out = []
+    for y in range(GY):
+        for x in range(GX):
+            s = e[y * ch:(y + 1) * ch, x * cw:(x + 1) * cw].copy()
+            for _ in range(3):
+                i, j = np.unravel_index(s.argmax(), s.shape)
+                if s[i, j] < floor:
+                    break
+                out.append((x * cw + j, y * ch + i))
+                s[max(0, i - 8):i + 9, max(0, j - 8):j + 9] = 0
+    return np.array(out, np.float32).reshape(-1, 1, 2)
+
+
+def movement(prev, g, last, unit):
+    """(dx, dy, rotation) between two frames, in % of the long side and degrees; None if it can't be told."""
+    pts = features(prev)
+    if len(pts) < 20:
+        return None
+    lk = dict(winSize=(31, 31), maxLevel=4)
+    n, st, _ = cv2.calcOpticalFlowPyrLK(prev, g, pts, None, **lk)
+    back, st2, _ = cv2.calcOpticalFlowPyrLK(g, prev, n, None, **lk)
+    ok = (st.ravel() == 1) & (st2.ravel() == 1) & (np.linalg.norm((pts - back).reshape(-1, 2), axis=1) < 1)
+    c = np.array([g.shape[1] / 2, g.shape[0] / 2], np.float32)
+    P, N = pts.reshape(-1, 2)[ok] - c, n.reshape(-1, 2)[ok] - c
+    found = []
+    for _ in range(3):            # up to 3 things moving differently (background, car, person)
+        if len(P) < 20:
+            break
+        M, inl = cv2.estimateAffinePartial2D(P, N, ransacReprojThreshold=1.5)
+        if M is None:
+            break
+        k = inl.ravel() == 1
+        if k.sum() < max(20, 0.2 * len(pts)):
+            break
+        if 0.8 < np.hypot(M[0, 0], M[1, 0]) < 1.25:
+            found.append((M[0, 2] / unit, M[1, 2] / unit, np.degrees(np.arctan2(M[1, 0], M[0, 0]))))
+        P, N = P[~k], N[~k]
+    # the background is the one that carries on as before
+    return min(found, key=lambda m: np.hypot(m[0] - last[0], m[1] - last[1])) if found else None
+
+
+def analyse(f, info, progress):
+    """Per-frame movement at about 30 fps: times, (dx, dy, rotation), tracking lost?"""
+    st = f.stat()
+    key = hashlib.sha1(f"{ANALYSIS}|{f.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:20]
+    cached = CACHE / f"{key}.npz"
+    try:
+        with np.load(cached) as d:
+            return d["t"], d["v"], d["lost"]
+    except Exception:
+        pass
+
+    step = max(1, round(info["fps"] / 30))
+    k = 640 / max(info["w"], info["h"])
+    w, h = int(info["w"] * k) // 2 * 2, int(info["h"] * k) // 2 * 2
+    idx = f"0:{info['index']}"
+    rc, out, _ = run(["ffprobe", "-v", "error", "-select_streams", str(info["index"]),
+                      "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", f])
+    ts = []
+    for line in out.splitlines():
+        part = line.split(",")
+        try:
+            if "D" not in part[1]:    # D = hidden by an edit list
+                ts.append(float(part[0]))
+        except (ValueError, IndexError):
+            pass
+    ts = sorted(ts)[::step]
+    if len(ts) < 2:
+        raise Fail("couldn't read frame times")
+
+    vf = (f"select='not(mod(n\\,{step}))'," if step > 1 else "") + f"scale={w}:{h}"
+    with tempfile.TemporaryFile() as errf:
+        p = spawn(["ffmpeg", "-nostdin", "-v", "error", "-hwaccel", "videotoolbox", "-noautorotate", "-i", str(f),
+                   "-map", idx, "-vf", vf, "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                  stdout=subprocess.PIPE, stderr=errf)
+        prev, rows, last = None, [], (0.0, 0.0, 0.0)
+        try:
+            while not stop.is_set():
+                b = p.stdout.read(w * h)
+                if len(b) < w * h:
+                    break
+                g = np.frombuffer(b, np.uint8).reshape(h, w)
+                m = movement(prev, g, last, 640 / 100) if prev is not None else last
+                rows.append((*(m or (0, 0, 0)), m is None))
+                if m:
+                    last = m
+                prev = g
+                progress(len(rows) / len(ts))
+            p.stdout.close()
+            if p.wait() and not stop.is_set():
+                errf.seek(0)
+                raise Fail((errf.read().decode(errors="replace").strip().splitlines() or ["decode failed"])[-1])
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            with lock:
+                children.discard(p)
+    if stop.is_set():
+        raise Fail("interrupted")
+    if abs(len(rows) - len(ts)) > max(2, 0.01 * len(ts)):
+        raise Fail(f"read {len(rows)} of {len(ts)} frames")
+    n = min(len(rows), len(ts))
+    a = np.array(rows[:n], float)
+    t, v, lost = np.array(ts[:n]), a[:, :3], a[:, 3] > 0
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = CACHE / f".{key}.{os.getpid()}.npz"
+        np.savez(tmp, t=t, v=v, lost=lost)
+        tmp.replace(cached)
+    except OSError:
+        pass
+    return t, v, lost
+
+
+# ---- 2. find the shaky parts ----
+def smooth(x, sigma):
+    r = int(4 * sigma) + 1
+    k = np.exp(-0.5 * (np.arange(-r, r + 1) / sigma) ** 2)
+    return np.convolve(np.pad(x, r, mode="edge"), k / k.sum(), "valid")
+
+
+def find_parts(t, v, lost, sensitivity, margin, minimum):
+    """-> keep [(start, end)], bad [(start, end, peak)]; None if the picture can't be tracked."""
+    if lost.mean() > 0.5:
+        return None
+    fps = (len(t) - 1) / (t[-1] - t[0])
+    # a part is shaky if it peaks above `high`; it then extends until the score drops below `low`
+    high = 1.5 * 4 ** (1 - 2 * sensitivity)
+    low = high / 5
+    v = v * (fps / 30)            # the limits were set on 30 fps clips
+    for c in range(3):
+        v[lost, c] = np.interp(t[lost], t[~lost], v[~lost, c])
+    res = [v[:, c] - smooth(v[:, c], fps * 0.35) for c in range(3)]   # steady pans cancel out here
+    raw = np.hypot(np.hypot(res[0], res[1]), res[2] * 0.3)
+
+    # tracking lost for 0.4 s or more counts as shake; shorter is usually something crossing the frame
+    gap = lost.copy()
+    for k in range(len(t) - 3):
+        if lost[k] and not lost[k + 1] and lost[k + 2:k + 4].any():
+            gap[k + 1:k + 3] = True
+    for s, e in runs(gap):
+        if e - s >= 0.4 * fps:
+            raw[s:e] = np.maximum(raw[s:e], high * 1.35)
+
+    score = np.sqrt(smooth(raw ** 2, fps * 0.08))
+    end = t[-1] + 1 / fps
+    bad = [(t[s], t[e] if e < len(t) else end, score[s:e].max()) for s, e in runs(score > low) if score[s:e].max() > high]
+    keep, pos = [], 0.0
+    for s, e, _ in bad:
+        keep.append((pos, s - margin))
+        pos = e + margin
+    keep.append((pos, end))
+    return [(s, e) for s, e in keep if e - s >= minimum], bad
+
+
+def runs(mask):
+    d = np.flatnonzero(np.diff(np.r_[0, mask.astype(int), 0]))
+    return list(zip(d[::2], d[1::2]))
+
+
+# ---- 3. cut ----
+trim_lock = threading.Lock()
+
+
+def trimmer():
+    """Compile trim.swift once per source version."""
+    src = HERE / "trim.swift"
+    binary = CACHE / f"trim-{hashlib.sha1(src.read_bytes()).hexdigest()[:12]}"
+    with trim_lock:
+        if not binary.exists():
+            CACHE.mkdir(parents=True, exist_ok=True)
+            tmp = CACHE / f".trim-{os.getpid()}"
+            rc, _, err = run(["swiftc", "-O", src, "-o", tmp])
+            if rc:
+                raise Fail("couldn't build the trimmer (xcode-select --install)")
+            tmp.replace(binary)
+    return binary
+
+
+def atoms(fh, pos, end):
+    while pos + 8 <= end:
+        fh.seek(pos)
+        b = fh.read(16)
+        size, typ, hdr = struct.unpack(">I", b[:4])[0], b[4:8], 8
+        if size == 1:
+            size, hdr = struct.unpack(">Q", b[8:16])[0], 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr or pos + size > end:
+            return
+        if typ in (b"moov", b"trak", b"mdia"):
+            yield from atoms(fh, pos + hdr, pos + size)
+        else:
+            yield typ, pos + hdr
+        pos += size
+
+
+def copy_times(src, dst, offset):
+    """AVFoundation stamps 'now' as creation time: put back the recording time, plus where the part starts."""
+    when = 0
+    with open(src, "rb") as fh:
+        for typ, o in atoms(fh, 0, src.stat().st_size):
+            if typ == b"mvhd":
+                fh.seek(o)
+                b = fh.read(12)
+                when = struct.unpack(">Q", b[4:12])[0] if b[0] == 1 else struct.unpack(">I", b[4:8])[0]
+                break
+    when += int(offset)
+    if int(offset) >= when or when >= 1 << 32:    # unknown recording time
+        return
+    with open(dst, "r+b") as fh:
+        for typ, o in list(atoms(fh, 0, dst.stat().st_size)):
+            if typ in (b"mvhd", b"tkhd", b"mdhd"):
+                fh.seek(o)
+                ver = fh.read(1)[0]
+                fh.seek(o + 4)
+                fh.write(struct.pack(">QQ", when, when) if ver == 1 else struct.pack(">II", when, when))
+
+
+def finish(src, part):
+    st = src.stat()
+    os.utime(part, ns=(st.st_atime_ns, st.st_mtime_ns))
+    run(["xattr", "-w", TAG, src.name, part])
+    if not tag_of(part):
+        raise Fail("couldn't tag the output file")
+
+
+def tag_of(f):
+    rc, out, _ = run(["xattr", "-p", TAG, f])
+    return out.strip() if rc == 0 else ""
+
+
+def cut(src, info, keep, tmp):
+    parts = []
+    for n, (s, e) in enumerate(keep, 1):
+        part = tmp / f"{n}.mov"
+        rc, _, err = run([trimmer(), src, part, f"{s:.4f}", f"{e:.4f}"])
+        if rc:
+            raise Fail(err or "trim failed")
+        got = probe(part)
+        if (got["w"], got["h"], got["audio"]) != (info["w"], info["h"], info["audio"]) or abs(got["dur"] - (e - s)) > 0.25:
+            raise Fail("a cut part doesn't match the original (size, audio tracks or length)")
+        copy_times(src, part, s)
+        finish(src, part)
+        parts.append(part)
+    return parts
+
+
+def copy_whole(src, tmp):
+    part = tmp / src.name         # APFS clone when possible (instant)
+    rc = run(["cp", "-cp", src, part])[0]
+    if rc:
+        shutil.copy2(src, part)
+    run(["chflags", "nouchg", part])
+    part.chmod(part.stat().st_mode | 0o200)
+    if part.stat().st_size != src.stat().st_size:
+        raise Fail("size mismatch after copy")
+    finish(src, part)
+    return [part]
+
+
+# ---- one clip (runs in a worker thread) ----
+class Job:
+    def __init__(self, n, src, rel, out):
+        self.n, self.src, self.rel, self.out = n, src, rel, out
+        self.pct, self.state = 0.0, "waiting"
+
+
+def work(job, args, inplace):
+    info = probe(job.src)
+    job.state = "analysing"
+
+    def progress(x):
+        job.pct = min(100.0, 100 * x)
+    t, v, lost = analyse(job.src, info, progress)
+    found = find_parts(t, v, lost, args.sensitivity, args.margin, args.min)
+    res = dict(info=info, found=found, kind="review", parts=[], tmp=None)
+    if found is None:
+        return res
+    keep, bad = found
+    res["kind"] = "steady" if not bad else "cut" if keep else "nothing"
+    if args.dry_run or res["kind"] == "nothing" or (res["kind"] == "steady" and inplace):
+        return res
+    job.state = "cutting"
+    job.out.mkdir(parents=True, exist_ok=True)
+    tmp = res["tmp"] = Path(tempfile.mkdtemp(prefix=".shakecut-", dir=job.out))
+    with lock:
+        tmpdirs.add(tmp)
+    try:
+        res["parts"] = cut(job.src, info, keep, tmp) if res["kind"] == "cut" else copy_whole(job.src, tmp)
+    except BaseException:
+        drop(tmp)
+        raise
+    return res
+
+
+tmpdirs = set()
+
+
+def drop(tmp):
+    shutil.rmtree(tmp, ignore_errors=True)
+    with lock:
+        tmpdirs.discard(tmp)
+
+
+def existing_outputs(job):
+    """Files this tool made earlier from this clip."""
+    names = [job.src.name] + [f.name for f in job.out.glob("*.mov") if is_part(f, job.src)] if job.out.is_dir() else []
+    return [job.out / n for n in names if (job.out / n) != job.src and (job.out / n).exists() and tag_of(job.out / n) == job.src.name]
+
+
+def is_part(f, src):
+    return f.stem.startswith(src.stem + "_") and f.stem[len(src.stem) + 1:].isdigit()
+
+
+def publish(job, res, overwrite):
+    """Move finished parts into place; never replaces a file this tool didn't make."""
+    finals = [job.out / (p.name if res["kind"] == "steady" else f"{job.src.stem}_{p.stem}.mov") for p in res["parts"]]
+    old = existing_outputs(job)
+    for x in finals:
+        if x.exists() and not (overwrite and x in old):
+            raise Fail(f"{x.name} already exists and isn't an earlier result for this clip")
+    for p, x in zip(res["parts"], finals):
+        os.replace(p, x)
+    for x in old:
+        if x not in finals:
+            x.unlink()
+    return finals
+
+
+# ---- output ----
+def clock(s):
+    return f"{int(s // 60)}:{s % 60:04.1f}"
+
+
+def describe(res, names=None):
+    lines = []
+    keep, bad = res["found"]
+    end = max([e for _, e in keep] + [e for _, e, _ in bad])
+    items = [(s, e, None, n) for n, (s, e) in enumerate(keep)]
+    pos = 0.0
+    for s, e in keep + [(end, end)]:
+        if s - pos > 0.05:
+            peak = max([p for bs, be, p in bad if be > pos and bs < s], default=0)
+            items.append((pos, s, peak, None))
+        pos = e
+    for s, e, peak, n in sorted(items, key=lambda i: i[0]):
+        what = f"removed (shake {peak:.1f})" if n is None else f"keep{' -> ' + names[n].name if names else ''}"
+        lines.append(f"      {clock(s):>7} - {clock(e):>7}  {what}")
+    return lines
+
+
+def main():
+    def unit(s):
+        x = float(s)
+        if not 0 <= x <= 1:
+            raise argparse.ArgumentTypeError("must be between 0 and 1")
+        return x
+
+    def positive(s):
+        x = float(s)
+        if not 0 <= x < 3600:
+            raise argparse.ArgumentTypeError("must be 0 or more seconds")
+        return x
+
+    def count(s):
+        x = int(s)
+        if x < 1:
+            raise argparse.ArgumentTypeError("must be a positive integer")
+        return x
+
+    ap = argparse.ArgumentParser(prog="shakecut", formatter_class=argparse.RawDescriptionHelpFormatter, description=(
+        "Cut the shaky bits out of video clips. Saves each steady part as its own clip\n"
+        "(NAME_1.mov, NAME_2.mov...), without re-encoding. Originals are never modified."),
+        epilog="examples:\n  shakecut -i ~/Footage/Sony -n\n  shakecut -i ~/Footage/Sony -o ~/Footage/SonySteady -j 2\n  shakecut -i ~/Footage/C0230.mp4")
+    ap.add_argument("-i", "--src", type=Path, required=True, metavar="PATH", help="a clip, or a folder of clips")
+    ap.add_argument("-o", "--dest", type=Path, metavar="FOLDER", help="where to save (default: next to the originals)")
+    ap.add_argument("-r", "--recursive", action="store_true", help="include subfolders (structure is kept in dest)")
+    ap.add_argument("-s", "--sensitivity", type=unit, default=0.5, metavar="0-1", help="higher removes smaller shakes (default: 0.5)")
+    ap.add_argument("-m", "--min", type=positive, default=2.0, metavar="SEC", help="drop steady parts shorter than this (default: 2)")
+    ap.add_argument("--margin", type=positive, default=0.25, metavar="SEC", help="extra trimmed either side of a shake (default: 0.25)")
+    ap.add_argument("-j", "--jobs", type=count, default=1, help="clips processed in parallel (default: 1)")
+    ap.add_argument("-f", "--overwrite", action="store_true", help="redo clips that already have results")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="show what would be cut, don't write anything")
+    ap.add_argument("-v", "--version", action="version", version=f"shakecut {VERSION}")
+    args = ap.parse_args()
+
+    for c in ("ffmpeg", "ffprobe"):
+        if not shutil.which(c):
+            die(f"{c} not found (brew install ffmpeg)")
+    if not args.dry_run and not shutil.which("swiftc"):
+        die("swiftc not found (xcode-select --install)")
+    src = args.src.expanduser().resolve()
+    if not src.exists():
+        die(f"not found: {src}")
+    root = src if src.is_dir() else src.parent
+    dest = args.dest.expanduser().resolve() if args.dest else root
+    if dest.exists() and not dest.is_dir():
+        die(f"not a folder: {dest}")
+    if args.recursive and dest != root and root in dest.parents:
+        die("with -r, dest must not be inside the source folder")
+
+    if src.is_dir():
+        files = [f for f in (src.rglob("*") if args.recursive else src.iterdir())
+                 if f.is_file() and f.suffix.lower() in EXTS and not any(p.startswith(".") for p in f.relative_to(src).parts)]
+        mine = [f for f in files if tag_of(f)] if dest == root else []
+        files = sorted((f for f in files if f not in mine), key=lambda f: f.stat().st_size)
+    else:
+        if src.suffix.lower() not in EXTS:
+            die("not an MP4/MOV/M4V file")
+        files, mine = [src], []
+    if not files:
+        die(f"no MP4/MOV/M4V files in {src}")
+
+    total = len(files)
+    where = "next to originals" if dest == root else dest
+    print(f"Sensitivity: {args.sensitivity:g} | Min part: {args.min:g}s | Margin: {args.margin:g}s | Jobs: {args.jobs} | Files: {total} | Save: {where}")
+    if mine:
+        print(f"Leaving out {len(mine)} clip(s) made by shakecut earlier")
+
+    tally = dict(cut=0, steady=0, nothing=0, review=0, skipped=0, failed=0)
+    listed = dict(nothing=[], review=[], failed=[])
+    nparts = 0
+    drawn = 0
+
+    def clear():
+        nonlocal drawn
+        if TTY and drawn:
+            print(f"\033[{drawn}A\033[J", end="")
+        drawn = 0
+
+    def board(active):
+        nonlocal drawn
+        clear()
+        if not TTY:
+            return
+        for j in sorted(active, key=lambda j: j.n):
+            if j.state == "waiting":
+                continue
+            n = int(j.pct / 5)
+            print(f"  [{j.n}/{total}] {j.rel}  [{'#' * n}{'-' * (20 - n)}] {j.pct:5.1f}%  {j.state}"[:shutil.get_terminal_size().columns - 1])
+            drawn += 1
+        sys.stdout.flush()
+
+    def say(mark, job, text):
+        clear()
+        print(f"{mark} [{job.n}/{total}] {job.rel}  {text}", flush=True)
+
+    def fail(job, why):
+        tally["failed"] += 1
+        listed["failed"].append(job.rel)
+        say("✗", job, f"FAILED ({why})")
+
+    def on_term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_term)
+
+    pool = cf.ThreadPoolExecutor(args.jobs)
+    pending, seen = {}, {}
+    try:
+        for n, f in enumerate(files, 1):
+            rel = f.relative_to(root)
+            job = Job(n, f, str(rel), dest / rel.parent)
+            key = str(job.out / f.stem).lower()
+            if key in seen:
+                fail(job, f"same output name as {seen[key]}")
+                continue
+            seen[key] = job.rel
+            if not args.overwrite and not args.dry_run and existing_outputs(job):
+                tally["skipped"] += 1
+                say("–", job, "skipped (already done, -f to redo)")
+                continue
+            pending[pool.submit(work, job, args, dest == root)] = job
+
+        while pending:
+            done, _ = cf.wait(pending, timeout=0.3, return_when=cf.FIRST_COMPLETED)
+            for fut in done:
+                job = pending.pop(fut)
+                try:
+                    res = fut.result()
+                except Fail as e:
+                    fail(job, e)
+                    continue
+                except Exception as e:
+                    fail(job, f"{type(e).__name__}: {e}")
+                    continue
+                names = None
+                if res["parts"]:
+                    try:
+                        names = publish(job, res, args.overwrite)
+                    except (Fail, OSError) as e:
+                        fail(job, e)
+                        continue
+                    finally:
+                        drop(res["tmp"])
+                kind = res["kind"]
+                tally[kind] += 1
+                if kind in listed:
+                    listed[kind].append(job.rel)
+                if kind == "review":
+                    say("?", job, "can't track the picture (dark, blurred or plain): not cut, check it yourself")
+                elif kind == "steady":
+                    say("✓", job, "steady, " + ("left as is" if dest == root else "would be copied whole" if args.dry_run else "copied whole"))
+                else:
+                    keep = res["found"][0]
+                    nparts += len(keep)
+                    head = f"{len(keep)} steady part(s), {sum(e - s for s, e in keep):.1f}s of {res['info']['dur']:.1f}s" if keep else "nothing steady long enough"
+                    say("✓" if keep else "–", job, head)
+                    print("\n".join(describe(res, names)), flush=True)
+            board(pending.values())
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        stop.set()
+        for fut in pending:
+            fut.cancel()
+        with lock:
+            kids = list(children)
+        for p in kids:
+            p.kill()
+        pool.shutdown(wait=True)
+        for tmp in list(tmpdirs):
+            drop(tmp)
+        print("\nInterrupted.")
+        sys.exit(130)
+    pool.shutdown()
+    clear()
+    print(f"{'Dry run: nothing written.' if args.dry_run else 'Finished:'} {tally['cut']} cut into {nparts} part(s), {tally['steady']} already steady, "
+          f"{tally['nothing']} with nothing steady, {tally['review']} to review, {tally['skipped']} skipped, {tally['failed']} failed (of {total}).")
+    for key, title in (("nothing", "Nothing steady, not saved:"), ("review", "Check these yourself, not saved:"), ("failed", "Failed:")):
+        if listed[key]:
+            print(title, *[f"  {x}" for x in listed[key]], sep="\n")
+    sys.exit(1 if tally["failed"] else 0)
+
+
+if __name__ == "__main__":
+    main()
