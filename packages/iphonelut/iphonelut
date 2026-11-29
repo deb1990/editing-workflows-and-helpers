@@ -2,7 +2,7 @@
 # iphonelut — normalise iPhone Apple Log and HLG (HDR) clips to Rec.709 the way Apple does.
 
 set -u
-VERSION=1.1.0
+VERSION=1.2.0
 PROG=${0:t}
 HERE=${0:A:h}   # real folder, even when run through the symlink
 
@@ -11,6 +11,7 @@ LUT2=""
 LUTH=""
 HLG=convert
 CODEC=auto
+ENGINE=auto
 JOBS=1
 RECURSIVE=0
 FCC_ONLY=0
@@ -40,6 +41,8 @@ Options:
       --fcc-only           only clips shot with Final Cut Camera
   -c, --codec <name>       auto | h265 | prores | h264     (default: $CODEC)
                            auto: ProRes stays ProRes, everything else becomes H.265
+      --engine <name>      auto | gpu | cpu                (default: $ENGINE)
+                           auto: GPU, falling back to ffmpeg (cpu) if a clip fails
       --lut <file>         .cube for Apple Log             (default: Apple's, found on this Mac)
       --lut2 <file>        .cube for Apple Log 2           (default: Apple's, from Final Cut Pro)
       --hlg <mode>         convert | copy | ignore         (default: $HLG)
@@ -63,6 +66,7 @@ zparseopts -D -E -F -- \
   i:=o_i -src:=o_i \
   o:=o_o -dest:=o_o \
   c:=o_c -codec:=o_c \
+  -engine:=o_e \
   -lut:=o_l1 \
   -lut2:=o_l2 \
   -lut-hlg:=o_lh \
@@ -79,6 +83,7 @@ zparseopts -D -E -F -- \
 (( ${#o_h} )) && { usage; exit 0; }
 (( ${#o_v} )) && { echo "$PROG $VERSION"; exit 0; }
 (( ${#o_c} )) && CODEC=${${o_c[-1]#=}:l}
+(( ${#o_e} )) && ENGINE=${${o_e[-1]#=}:l}
 (( ${#o_l1} )) && LUT1=${o_l1[-1]#=}
 (( ${#o_l2} )) && LUT2=${o_l2[-1]#=}
 (( ${#o_lh} )) && LUTH=${o_lh[-1]#=}
@@ -106,6 +111,7 @@ case $CODEC in
 esac
 [[ -n $SRC && -d $SRC ]] || die "source folder not found: $SRC"
 [[ -n $DST ]] || die "dest folder is empty"
+[[ $ENGINE == (auto|gpu|cpu) ]] || die "unknown engine '$ENGINE' (use auto, gpu or cpu)"
 [[ $HLG == (convert|copy|ignore) ]] || die "unknown hlg mode '$HLG' (use convert, copy or ignore)"
 [[ -z $LUTH || -f $LUTH ]] || die "LUT not found: $LUTH"
 [[ -z $LUT1 || -f $LUT1 ]] || die "LUT not found: $LUT1"
@@ -172,7 +178,7 @@ prepare_lut() {
 
 echo "LUT (Apple Log):   ${LUT1:-not found}"
 echo "LUT (Apple Log 2): ${LUT2:-not found}"
-echo "HLG: $HLG${LUTH:+ ($LUTH)} | Codec: $CODEC | Recursive: $RECURSIVE | Jobs: $JOBS | Files: $total"
+echo "HLG: $HLG${LUTH:+ ($LUTH)} | Engine: $ENGINE | Codec: $CODEC | Recursive: $RECURSIVE | Jobs: $JOBS | Files: $total"
 (( DRY_RUN )) || mkdir -p "$DST" || die "cannot create $DST"
 
 # ---- helpers ----
@@ -205,6 +211,44 @@ prepare_hlg() {
       mkdir -p "${cache:h}" && mv "$STATE_DIR/new.cube" "$cache" || return 1
   fi
   cp "$cache" "$STATE_DIR/hlg.cube"
+}
+
+# compile the GPU helper once per source version; sets GPUBIN
+GPUBIN="" GPU_TRIED=0
+prepare_gpu() {
+  (( GPU_TRIED )) && { [[ -n $GPUBIN ]]; return; }
+  GPU_TRIED=1
+  local bin="$HOME/Library/Caches/iphonelut/gpuconvert-$(shasum "$HERE/gpuconvert.swift" | cut -c1-12)"
+  if [[ ! -x $bin ]]; then
+    mkdir -p "${bin:h}" && swiftc -O "$HERE/gpuconvert.swift" -o "$STATE_DIR/gpuconvert" 2>/dev/null &&
+      mv "$STATE_DIR/gpuconvert" "$bin" || return 1
+  fi
+  GPUBIN=$bin
+}
+
+# AVFoundation stamps "now" into the movie header: restore the source's recording time
+copy_times() {
+  perl -e '
+    my ($src, $dst) = @ARGV;
+    my %in = map { $_ => 1 } qw(moov trak mdia);
+    sub walk { my ($fh, $pos, $end, $cb) = @_;
+      while ($pos + 8 <= $end) {
+        my $b; seek($fh, $pos, 0); read($fh, $b, 16);
+        my ($size, $type) = unpack("N a4", $b); my $hdr = 8;
+        if ($size == 1) { $size = unpack("Q>", substr($b, 8, 8)); $hdr = 16 } elsif ($size == 0) { $size = $end - $pos }
+        last if $size < $hdr || $pos + $size > $end;
+        if ($in{$type}) { walk($fh, $pos + $hdr, $pos + $size, $cb) } else { $cb->($type, $pos + $hdr) }
+        $pos += $size;
+      } }
+    open(my $i, "<:raw", $src) or exit 1; my $t;
+    walk($i, 0, -s $i, sub { my ($ty, $o) = @_; return if $ty ne "mvhd"; my $b; seek($i, $o, 0); read($i, $b, 12);
+      $t = unpack("C", $b) == 1 ? unpack("Q>", substr($b, 4, 8)) : unpack("N", substr($b, 4, 4)); });
+    exit 0 unless $t && $t < 4294967296;
+    open(my $d, "+<:raw", $dst) or exit 1;
+    walk($d, 0, -s $d, sub { my ($ty, $o) = @_; return unless $ty =~ /^(mvhd|tkhd|mdhd)$/; my $v; seek($d, $o, 0); read($d, $v, 1);
+      seek($d, $o + 4, 0); print $d (unpack("C", $v) == 1 ? pack("Q>", $t) : pack("N", $t)); });
+    close($d) or exit 1;
+  ' "$1" "$2"
 }
 
 # classify one clip from its header: sets LOG (log1|log2|other|none) and FCC (0|1)
@@ -296,10 +340,23 @@ convert_bg() {
   vf+=",setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
   vf+=",sidedata=mode=delete:type=AMBIENT_VIEWING_ENVIRONMENT"   # HDR-only hint
 
-  if ! ffmpeg -nostdin -v error -y -progress "$st.progress" -i "$f" \
+  local ok=0
+  if [[ $ENGINE != cpu && -n $GPUBIN ]]; then
+    "$GPUBIN" "$f" "$part" "$STATE_DIR/$log.cube" $codec $br "$st.progress" 2>"$st.err" &&
+      copy_times "$f" "$part" && ok=1
+    if (( ok )); then note=""
+    else
+      rm -f "$part"
+      [[ $ENGINE == auto ]] && note="GPU failed, used ffmpeg${note:+; $note}"
+    fi
+  fi
+  if (( ! ok )) && [[ $ENGINE != gpu ]]; then
+    ffmpeg -nostdin -v error -y -progress "$st.progress" -i "$f" \
       -map 0:v:0 "${amap[@]}" -vf "$vf" "${venc[@]}" -c:a copy -fps_mode passthrough \
-      -map_metadata 0 -movflags +use_metadata_tags+write_colr -f mov "$part" 2>"$st.err"; then
-    why="ffmpeg: $(tail -1 "$st.err")"
+      -map_metadata 0 -movflags +use_metadata_tags+write_colr -f mov "$part" 2>"$st.err" && ok=1
+  fi
+  if (( ! ok )); then
+    why="$(tail -1 "$st.err")"
   elif ! probe "$part"; then
     why="output unreadable"
   elif (( W * H != w * h || DUR < dur - 0.5 || DUR > dur + 0.5 )); then
@@ -432,6 +489,9 @@ for f in "${files[@]}"; do
   fi
   if [[ $kind == lut && $LOG == hlg ]] && ! prepare_hlg; then
     fail "couldn't make the HLG LUT (needs Xcode tools: xcode-select --install)"; continue
+  fi
+  if [[ $kind == lut && $ENGINE != cpu ]] && ! prepare_gpu && [[ $ENGINE == gpu ]]; then
+    fail "couldn't build the GPU engine (needs Xcode tools: xcode-select --install)"; continue
   fi
   if ! mkdir -p "${out:h}" || [[ -d $out ]]; then fail "can't write to dest"; continue; fi
 

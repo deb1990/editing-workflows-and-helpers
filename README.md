@@ -11,7 +11,7 @@ A collection of small tools and scripts for video/photo editing workflows.
 | | Fix rotation | [landscapefix](packages/landscapefix) |
 | **iPhone** | Apply LUT / normalise to Rec.709 (Log and HLG) | [iphonelut](packages/iphonelut) |
 | | Cut by shake and remove jerky parts? | none yet |
-| | Fix rotation | [landscapefix](packages/landscapefix) (run before `iphonelut`, which bakes rotation in) |
+| | Fix rotation | [landscapefix](packages/landscapefix) (run before `iphonelut`; its ffmpeg fallback bakes rotation in) |
 | **Drone + GoPro** | Cut by shake and remove jerky parts? | none yet |
 
 `landscapefix` fixes wrong rotation flags. Clips that end up upside down need `--rotate 180`, and turns mid-clip aren't handled yet ([TODO](packages/landscapefix/TODO.md)).
