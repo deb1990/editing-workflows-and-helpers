@@ -3,7 +3,8 @@
 Finds the shaky parts of video clips (bumps, fumbles, swinging the camera to the ground) and saves each steady part as its own clip. Works on any camera: it measures movement from the picture, so it needs no gyro data. Runs locally, no AI.
 
 - **No re-encoding**: frame-accurate cuts with Apple's passthrough export, so quality and bitrate don't change
-- Smooth pans are kept, and cars or people crossing the frame aren't usually mistaken for shake
+- **Drone mode** (`--drone`): keeps only push in, push out and orbit shots
+- Smooth pans are kept (not in drone mode), and cars or people crossing the frame aren't usually mistaken for shake
 - Keeps the rotation flag, audio tracks, recording time and file date
 - **Originals are never modified**, and it never replaces a file it didn't make
 - Parallel jobs, resume, preview (analysis is cached, so the real run after a preview is quick)
@@ -33,6 +34,7 @@ shakecut -i <clip or folder> [-o <dest_folder>] [options]
 | `-i, --src <path>` | a clip, or a folder of clips (required) | |
 | `-o, --dest <folder>` | where to save | next to the originals |
 | `-r, --recursive` | include subfolders, keeping their structure | off |
+| `--drone` | keep only push in, push out and orbit shots (see below) | off |
 | `-s, --sensitivity <0-1>` | higher removes smaller shakes | `0.5` |
 | `-m, --min <sec>` | drop steady parts shorter than this | `2` |
 | `--margin <sec>` | extra trimmed either side of a shake | `0.25` |
@@ -60,6 +62,31 @@ shakecut -i ~/Desktop/Sony -o ~/Desktop/SonySteady -j 2
 shakecut -i ~/Desktop/C0230.mp4 -s 0.3
 ```
 
+## Drone mode
+
+```bash
+shakecut --drone -i ~/Desktop/Drone -o ~/Desktop/DroneGood -n
+```
+
+| Movement | Result |
+|---|---|
+| Push in / push out (climbing or tilting a little is fine) | kept |
+| Orbit, including spirals | kept, even when a bit shaky |
+| Turning on the spot, curved flight, changing direction | removed |
+| Sideways, straight up or down, hovering | removed |
+| Repositioning: a quick move that never settles to a steady speed | removed |
+| Tracking lost, or a violent jerk | removed |
+
+The preview names each part, such as `keep (orbit left)` or `removed (turning on the spot)`.
+
+How orbits stay whole: the picture's movement is split into camera rotation and camera travel. Wobble is rotation, so the travel still reads as an orbit. Orbits are judged over about 2 s, short doubts don't split them, and their shake limit is 2.5 times looser than for pushes.
+
+Drone-mode limits:
+- Limits were set on generated clips and one real DJI orbit; real pushes aren't tested.
+- A straight-down push or orbit, very distant scenery, or a view that is mostly sea or sky may be misread.
+- Changes of direction shorter than about 1 s may be kept.
+- A different mode doesn't redo clips that already have results in the same folder: use `-f`, or another folder.
+
 ## How it works
 
 1. ffmpeg decodes small grey frames at about 30 fps.
@@ -69,7 +96,7 @@ shakecut -i ~/Desktop/C0230.mp4 -s 0.3
 
 ## Limits
 
-- Limits were set on two handheld clips (iPhone and Sony); walking and drone footage aren't tested.
+- Limits were set on two handheld clips (iPhone and Sony); walking footage isn't tested.
 - It looks at movement only: a steady shot of the ground is kept, and cuts can land mid-sentence.
 - A fast but deliberate swing counts as shake.
 - A subject filling much of the frame can hide camera shake.

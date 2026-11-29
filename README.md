@@ -12,7 +12,8 @@ A collection of small tools and scripts for video/photo editing workflows.
 | **iPhone** | Apply LUT / normalise to Rec.709 (Log and HLG) | [iphonelut](packages/iphonelut) |
 | | Cut out shaky parts | [shakecut](packages/shakecut) |
 | | Fix rotation | [landscapefix](packages/landscapefix) (run before `iphonelut`; its ffmpeg fallback bakes rotation in) |
-| **Drone + GoPro** | Cut out shaky parts | [shakecut](packages/shakecut) (not tested on these yet) |
+| **Drone** | Keep only push in, push out and orbit shots | [shakecut](packages/shakecut) `--drone` (tested on generated clips and one real orbit) |
+| **GoPro** | Cut out shaky parts | [shakecut](packages/shakecut) (not tested on these yet) |
 
 `landscapefix` fixes wrong rotation flags. Clips that end up upside down need `--rotate 180`, and turns mid-clip aren't handled yet ([TODO](packages/landscapefix/TODO.md)).
 
@@ -25,7 +26,7 @@ A collection of small tools and scripts for video/photo editing workflows.
 | [gyrobatch](packages/gyrobatch) | Batch-stabilise video clips with Gyroflow using camera gyro data (free alternative to Sony Catalyst) |
 | [landscapefix](packages/landscapefix) | Batch-fix clip orientation so everything plays in landscape, without re-encoding |
 | [iphonelut](packages/iphonelut) | Normalise iPhone Apple Log and HLG (HDR) clips to Rec.709 |
-| [shakecut](packages/shakecut) | Cut the shaky bits out of clips, saving each steady part without re-encoding |
+| [shakecut](packages/shakecut) | Cut the shaky bits out of clips, saving each steady part without re-encoding; drone mode keeps only push and orbit shots |
 
 ## Scripts
 

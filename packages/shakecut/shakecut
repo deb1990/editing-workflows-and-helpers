@@ -22,7 +22,10 @@ try:
 except ImportError:
     sys.exit(f"shakecut: needs OpenCV and NumPy: {sys.executable} -m pip install opencv-python numpy")
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+sys.dont_write_bytecode = True    # keep the repo folder clean
+import drone
+
 ANALYSIS = 1                      # bump when analyse() changes, so old cached results aren't used
 HERE = Path(__file__).resolve().parent
 CACHE = Path.home() / "Library/Caches/shakecut"
@@ -126,16 +129,34 @@ def movement(prev, g, last, unit):
     return min(found, key=lambda m: np.hypot(m[0] - last[0], m[1] - last[1])) if found else None
 
 
-def analyse(f, info, progress):
-    """Per-frame movement at about 30 fps: times, (dx, dy, rotation), tracking lost?"""
+def load(path, names):
+    try:
+        with np.load(path) as d:
+            return {n: d[n] for n in names}
+    except Exception:
+        return None
+
+
+def save(path, data):
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = CACHE / f".{path.stem}.{os.getpid()}.npz"
+        np.savez(tmp, **data)
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def analyse(f, info, progress, flight=False):
+    """Per-frame movement at about 30 fps: times, (dx, dy, rotation), tracking lost?; and point tracks for drone mode"""
     st = f.stat()
     key = hashlib.sha1(f"{ANALYSIS}|{f.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:20]
     cached = CACHE / f"{key}.npz"
-    try:
-        with np.load(cached) as d:
-            return d["t"], d["v"], d["lost"]
-    except Exception:
-        pass
+    cached2 = CACHE / f"{key}-drone{drone.ANALYSIS}.npz"
+    shake = load(cached, ("t", "v", "lost"))
+    tracks = load(cached2, ("t", "dt", "pts")) if flight else None
+    if shake and (tracks or not flight):
+        return shake["t"], shake["v"], shake["lost"], tracks
 
     step = max(1, round(info["fps"] / 30))
     k = 640 / max(info["w"], info["h"])
@@ -161,13 +182,16 @@ def analyse(f, info, progress):
                    "-map", idx, "-vf", vf, "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-"],
                   stdout=subprocess.PIPE, stderr=errf)
         prev, rows, last = None, [], (0.0, 0.0, 0.0)
+        tracker = drone.Tracker(np.array(ts), features) if flight else None
         try:
             while not stop.is_set():
                 b = p.stdout.read(w * h)
                 if len(b) < w * h:
                     break
                 g = np.frombuffer(b, np.uint8).reshape(h, w)
-                m = movement(prev, g, last, 640 / 100) if prev is not None else last
+                if tracker:
+                    tracker.add(g)
+                m = last if prev is None or shake else movement(prev, g, last, 640 / 100)
                 rows.append((*(m or (0, 0, 0)), m is None))
                 if m:
                     last = m
@@ -188,16 +212,14 @@ def analyse(f, info, progress):
     if abs(len(rows) - len(ts)) > max(2, 0.01 * len(ts)):
         raise Fail(f"read {len(rows)} of {len(ts)} frames")
     n = min(len(rows), len(ts))
-    a = np.array(rows[:n], float)
-    t, v, lost = np.array(ts[:n]), a[:, :3], a[:, 3] > 0
-    try:
-        CACHE.mkdir(parents=True, exist_ok=True)
-        tmp = CACHE / f".{key}.{os.getpid()}.npz"
-        np.savez(tmp, t=t, v=v, lost=lost)
-        tmp.replace(cached)
-    except OSError:
-        pass
-    return t, v, lost
+    if not shake:
+        a = np.array(rows[:n], float)
+        shake = dict(t=np.array(ts[:n]), v=a[:, :3], lost=a[:, 3] > 0)
+        save(cached, shake)
+    if tracker:
+        tracks = tracker.result()
+        save(cached2, tracks)
+    return shake["t"], shake["v"], shake["lost"], tracks
 
 
 # ---- 2. find the shaky parts ----
@@ -207,14 +229,14 @@ def smooth(x, sigma):
     return np.convolve(np.pad(x, r, mode="edge"), k / k.sum(), "valid")
 
 
-def find_parts(t, v, lost, sensitivity, margin, minimum):
-    """-> keep [(start, end)], bad [(start, end, peak)]; None if the picture can't be tracked."""
-    if lost.mean() > 0.5:
-        return None
-    fps = (len(t) - 1) / (t[-1] - t[0])
+def limits(sensitivity):
     # a part is shaky if it peaks above `high`; it then extends until the score drops below `low`
     high = 1.5 * 4 ** (1 - 2 * sensitivity)
-    low = high / 5
+    return high, high / 5
+
+
+def shake_score(t, v, lost, high):
+    fps = (len(t) - 1) / (t[-1] - t[0])
     v = v * (fps / 30)            # the limits were set on 30 fps clips
     for c in range(3):
         v[lost, c] = np.interp(t[lost], t[~lost], v[~lost, c])
@@ -229,9 +251,16 @@ def find_parts(t, v, lost, sensitivity, margin, minimum):
     for s, e in runs(gap):
         if e - s >= 0.4 * fps:
             raw[s:e] = np.maximum(raw[s:e], high * 1.35)
+    return np.sqrt(smooth(raw ** 2, fps * 0.08))
 
-    score = np.sqrt(smooth(raw ** 2, fps * 0.08))
-    end = t[-1] + 1 / fps
+
+def find_parts(t, v, lost, sensitivity, margin, minimum):
+    """-> keep [(start, end)], bad [(start, end, peak)]; None if the picture can't be tracked."""
+    if lost.mean() > 0.5:
+        return None
+    high, low = limits(sensitivity)
+    score = shake_score(t, v, lost, high)
+    end = t[-1] + (t[-1] - t[0]) / (len(t) - 1)
     bad = [(t[s], t[e] if e < len(t) else end, score[s:e].max()) for s, e in runs(score > low) if score[s:e].max() > high]
     keep, pos = [], 0.0
     for s, e, _ in bad:
@@ -239,6 +268,43 @@ def find_parts(t, v, lost, sensitivity, margin, minimum):
         pos = e + margin
     keep.append((pos, end))
     return [(s, e) for s, e in keep if e - s >= minimum], bad
+
+
+ORBIT_SHAKE = 2.5                 # orbits may shake this much more than push in / out
+
+
+def find_flight(t, v, lost, tracks, sensitivity, margin, minimum):
+    """Drone mode: -> keep, and notes [(start, end, text)] covering the clip; None if it can't be tracked."""
+    end = t[-1] + (t[-1] - t[0]) / (len(t) - 1)
+    segs = drone.segments(tracks, 640, end) if lost.mean() <= 0.5 else None
+    if segs is None:
+        return None
+    high, low = limits(sensitivity)
+    score = shake_score(t, v, lost, high * ORBIT_SHAKE)
+    strict = shake_score(t, v, lost, high)
+    keep, notes = [], []
+    for s, e, kind, why in segs:
+        if kind == "other":
+            notes.append((s, e, f"removed ({why})"))
+            continue
+        x, k = (score, ORBIT_SHAKE) if kind.startswith("orbit") else (strict, 1)
+        x = np.where((t >= s) & (t < e), x, 0)
+        pos, left = s, s + (margin if s > 0 else 0)
+        for a, b in runs(x > low * k) + [(None, None)]:
+            if a is not None and x[a:b].max() <= high * k:
+                continue
+            stop_ = e if a is None else t[a]
+            right = stop_ - (margin if stop_ < end else 0)
+            if right - left >= minimum:
+                keep.append((left, right))
+                notes.append((pos, stop_, f"keep ({kind})"))
+            elif stop_ - pos > 0.05:
+                notes.append((pos, stop_, f"removed ({kind}, too short)"))
+            if a is not None:
+                pos = t[b] if b < len(t) else end
+                left = pos + margin
+                notes.append((t[a], pos, f"removed (shake {x[a:b].max():.1f})"))
+    return keep, notes
 
 
 def runs(mask):
@@ -360,13 +426,17 @@ def work(job, args, inplace):
 
     def progress(x):
         job.pct = min(100.0, 100 * x)
-    t, v, lost = analyse(job.src, info, progress)
-    found = find_parts(t, v, lost, args.sensitivity, args.margin, args.min)
+    t, v, lost, tracks = analyse(job.src, info, progress, args.drone)
+    if args.drone:
+        found = find_flight(t, v, lost, tracks, args.sensitivity, args.margin, args.min)
+    else:
+        found = find_parts(t, v, lost, args.sensitivity, args.margin, args.min)
     res = dict(info=info, found=found, kind="review", parts=[], tmp=None)
     if found is None:
         return res
     keep, bad = found
-    res["kind"] = "steady" if not bad else "cut" if keep else "nothing"
+    whole = len(bad) == 1 and len(keep) == 1 if args.drone else not bad
+    res["kind"] = "steady" if whole else "cut" if keep else "nothing"
     if args.dry_run or res["kind"] == "nothing" or (res["kind"] == "steady" and inplace):
         return res
     job.state = "cutting"
@@ -421,9 +491,18 @@ def clock(s):
     return f"{int(s // 60)}:{s % 60:04.1f}"
 
 
-def describe(res, names=None):
+def describe(res, names=None, flight=False):
     lines = []
     keep, bad = res["found"]
+    if flight:
+        n = 0
+        for s, e, text in bad:
+            if text.startswith("keep"):
+                s, e = keep[n]        # the part as saved, after the margin
+                text += f" -> {names[n].name}" if names else ""
+                n += 1
+            lines.append(f"      {clock(s):>7} - {clock(e):>7}  {text}")
+        return lines
     end = max([e for _, e in keep] + [e for _, e, _ in bad])
     items = [(s, e, None, n) for n, (s, e) in enumerate(keep)]
     pos = 0.0
@@ -460,10 +539,11 @@ def main():
     ap = argparse.ArgumentParser(prog="shakecut", formatter_class=argparse.RawDescriptionHelpFormatter, description=(
         "Cut the shaky bits out of video clips. Saves each steady part as its own clip\n"
         "(NAME_1.mov, NAME_2.mov...), without re-encoding. Originals are never modified."),
-        epilog="examples:\n  shakecut -i ~/Footage/Sony -n\n  shakecut -i ~/Footage/Sony -o ~/Footage/SonySteady -j 2\n  shakecut -i ~/Footage/C0230.mp4")
+        epilog="examples:\n  shakecut -i ~/Footage/Sony -n\n  shakecut -i ~/Footage/Sony -o ~/Footage/SonySteady -j 2\n  shakecut -i ~/Footage/C0230.mp4\n  shakecut --drone -i ~/Footage/Drone -n")
     ap.add_argument("-i", "--src", type=Path, required=True, metavar="PATH", help="a clip, or a folder of clips")
     ap.add_argument("-o", "--dest", type=Path, metavar="FOLDER", help="where to save (default: next to the originals)")
     ap.add_argument("-r", "--recursive", action="store_true", help="include subfolders (structure is kept in dest)")
+    ap.add_argument("--drone", action="store_true", help="drone footage: keep only push in, push out and orbit shots (a shaky orbit is fine)")
     ap.add_argument("-s", "--sensitivity", type=unit, default=0.5, metavar="0-1", help="higher removes smaller shakes (default: 0.5)")
     ap.add_argument("-m", "--min", type=positive, default=2.0, metavar="SEC", help="drop steady parts shorter than this (default: 2)")
     ap.add_argument("--margin", type=positive, default=0.25, metavar="SEC", help="extra trimmed either side of a shake (default: 0.25)")
@@ -502,7 +582,7 @@ def main():
 
     total = len(files)
     where = "next to originals" if dest == root else dest
-    print(f"Sensitivity: {args.sensitivity:g} | Min part: {args.min:g}s | Margin: {args.margin:g}s | Jobs: {args.jobs} | Files: {total} | Save: {where}")
+    print(f"{'Drone mode | ' if args.drone else ''}Sensitivity: {args.sensitivity:g} | Min part: {args.min:g}s | Margin: {args.margin:g}s | Jobs: {args.jobs} | Files: {total} | Save: {where}")
     if mine:
         print(f"Leaving out {len(mine)} clip(s) made by shakecut earlier")
 
@@ -588,13 +668,13 @@ def main():
                 if kind == "review":
                     say("?", job, "can't track the picture (dark, blurred or plain): not cut, check it yourself")
                 elif kind == "steady":
-                    say("✓", job, "steady, " + ("left as is" if dest == root else "would be copied whole" if args.dry_run else "copied whole"))
+                    say("✓", job, (res["found"][1][0][2][6:-1] if args.drone else "steady") + ", " + ("left as is" if dest == root else "would be copied whole" if args.dry_run else "copied whole"))
                 else:
                     keep = res["found"][0]
                     nparts += len(keep)
-                    head = f"{len(keep)} steady part(s), {sum(e - s for s, e in keep):.1f}s of {res['info']['dur']:.1f}s" if keep else "nothing steady long enough"
+                    head = f"{len(keep)} {'good' if args.drone else 'steady'} part(s), {sum(e - s for s, e in keep):.1f}s of {res['info']['dur']:.1f}s" if keep else f"nothing {'worth keeping' if args.drone else 'steady long enough'}"
                     say("✓" if keep else "–", job, head)
-                    print("\n".join(describe(res, names)), flush=True)
+                    print("\n".join(describe(res, names, args.drone)), flush=True)
             board(pending.values())
     except KeyboardInterrupt:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
