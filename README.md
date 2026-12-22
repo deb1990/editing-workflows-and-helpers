@@ -35,6 +35,7 @@ A collection of small tools and scripts for video/photo editing workflows.
 | [hop-on-voice](scripts/hop-on-voice) | Gemini voice cloning and speech synthesis for Hop On travel documentary voiceovers |
 | [clip-colour](scripts/clip-colour) | Measure clips through their camera LUT and write Color Adjustments straight into a Final Cut project |
 | [camera-luts](scripts/camera-luts) | Review and rebuild camera-specific LUTs in a Final Cut project so every camera hits the same baseline before the final grade |
+| [trip-map](scripts/trip-map) | Flat documentary-style 4K map animations: flight (plane, country turns red on entry) and road-trip route (car, stop tags), rendered in parallel |
 
 ## Agent skills
 
@@ -51,6 +52,7 @@ Claude Code skills live in [`.claude/skills/`](.claude/skills) and are symlinked
 |---|---|
 | [clip-colour](.claude/skills/clip-colour) | Colour-correct one clip, a time range or the whole timeline in a Final Cut project (Claude Code) |
 | [camera-luts](.claude/skills/camera-luts) | Review the camera LUTs on a Final Cut timeline and create corrected ones (Claude Code) |
+| [trip-map](.claude/skills/trip-map) | Flight and road-trip map animations for a travel video in the approved flat style (Claude Code) |
 
 ## Layout
 

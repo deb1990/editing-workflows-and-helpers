@@ -1,0 +1,17 @@
+{
+  "from": {"name": "LONDON", "lat": 51.507, "lon": -0.128, "label_side": "right"},
+  "to": {"name": "MARRAKESH", "lat": 31.6295, "lon": -7.9811, "label_side": "left"},
+  "highlight": "Morocco",
+  "country_labels": [
+    {"text": "ENGLAND", "lat": 52.6, "lon": -1.6},
+    {"text": "MOROCCO", "lat": 32.7, "lon": -5.3, "appear": "arrival"}
+  ],
+  "label_skip": ["United Kingdom"],
+  "label_overrides": {"Algeria": [32.4, 0.6], "Portugal": [41.0, -7.75, 34]},
+  "arc_bulge": 0.12,
+  "seconds": 6,
+  "start_width_km": 2000,
+  "mid_width_km": 4200,
+  "end_width_km": 2800,
+  "end_center": {"lat": 33.2, "lon": -5.6}
+}
