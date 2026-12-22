@@ -3,6 +3,7 @@
 Finds the shaky parts of video clips (bumps, fumbles, swinging the camera to the ground) and saves each steady part as its own clip. Works on any camera: it measures movement from the picture, so it needs no gyro data. Runs locally, no AI.
 
 - **No re-encoding**: frame-accurate cuts with Apple's passthrough export, so quality and bitrate don't change
+- **Talking is never cut**: speech is detected with Apple's built-in sound classifier, and nothing is cut while someone speaks. Shaky lead-ins and tails outside the speech are still trimmed, and a talking part is kept even when shorter than `--min`
 - **Drone mode** (`--drone`): keeps only push in, push out and orbit shots
 - Smooth pans are kept (not in drone mode), and cars or people crossing the frame aren't usually mistaken for shake
 - Keeps the rotation flag, audio tracks, recording time and file date
@@ -38,6 +39,7 @@ shakecut -i <clip or folder> [-o <dest_folder>] [options]
 | `-s, --sensitivity <0-1>` | higher removes smaller shakes | `0.5` |
 | `-m, --min <sec>` | drop steady parts shorter than this | `2` |
 | `--margin <sec>` | extra trimmed either side of a shake | `0.25` |
+| `--no-speech` | don't protect talking | off |
 | `-j, --jobs <n>` | clips processed in parallel | `1` |
 | `-f, --overwrite` | redo clips that already have results | off |
 | `-n, --dry-run` | show what would be cut | off |
@@ -49,7 +51,8 @@ shakecut -i <clip or folder> [-o <dest_folder>] [options]
 | Some shaky parts | `NAME_1.mov`, `NAME_2.mov`... |
 | Steady throughout | copied whole (left as is when saving next to the originals) |
 | No steady part long enough | reported, not saved |
-| Can't be tracked (dark, blurred, plain) | reported, not saved |
+| Can't be tracked (dark, blurred, plain) | reported, not saved (kept whole if someone is talking) |
+| Someone talking | the report says `talking kept`; the talking stretch is never cut |
 
 ### Examples
 

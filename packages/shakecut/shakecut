@@ -22,7 +22,7 @@ try:
 except ImportError:
     sys.exit(f"shakecut: needs OpenCV and NumPy: {sys.executable} -m pip install opencv-python numpy")
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 sys.dont_write_bytecode = True    # keep the repo folder clean
 import drone
 
@@ -36,6 +36,11 @@ TTY = sys.stdout.isatty()
 stop = threading.Event()
 lock = threading.Lock()
 children = set()
+
+
+SPEECH_GAP = 0.6                  # pauses shorter than this stay inside one talking stretch
+SPEECH_PAD = 0.3                  # kept either side of a talking stretch
+SPEECH_MIN = 1.0                  # shorter speech is ignored
 
 
 class Fail(Exception):
@@ -254,20 +259,23 @@ def shake_score(t, v, lost, high):
     return np.sqrt(smooth(raw ** 2, fps * 0.08))
 
 
-def find_parts(t, v, lost, sensitivity, margin, minimum):
-    """-> keep [(start, end)], bad [(start, end, peak)]; None if the picture can't be tracked."""
+def find_parts(t, v, lost, sensitivity, margin, minimum, talk=()):
+    """-> keep [(start, end)], bad [(start, end, peak)]; None if the picture can't be tracked.
+    Talking stretches are never cut, and a part with talking in it is kept even when short."""
+    end = t[-1] + (t[-1] - t[0]) / (len(t) - 1)
     if lost.mean() > 0.5:
-        return None
+        return ([(0.0, end)], []) if talk else None
     high, low = limits(sensitivity)
     score = shake_score(t, v, lost, high)
-    end = t[-1] + (t[-1] - t[0]) / (len(t) - 1)
     bad = [(t[s], t[e] if e < len(t) else end, score[s:e].max()) for s, e in runs(score > low) if score[s:e].max() > high]
+    bad = protect(bad, talk)
     keep, pos = [], 0.0
     for s, e, _ in bad:
-        keep.append((pos, s - margin))
-        pos = e + margin
+        keep.append((pos, s - (0 if any(ts <= s <= te + 0.01 for ts, te in talk) else margin)))
+        pos = e + (0 if any(ts - 0.01 <= e <= te for ts, te in talk) else margin)
     keep.append((pos, end))
-    return [(s, e) for s, e in keep if e - s >= minimum], bad
+    talks = lambda s, e: any(ts < e and te > s for ts, te in talk)
+    return [(s, e) for s, e in keep if e - s >= minimum or (e - s > 0.5 and talks(s, e))], bad
 
 
 ORBIT_SHAKE = 2.5                 # orbits may shake this much more than push in / out
@@ -314,6 +322,52 @@ def runs(mask):
 
 # ---- 3. cut ----
 trim_lock = threading.Lock()
+
+
+def speech_bin():
+    """Compile speech.swift once per source version."""
+    src = HERE / "speech.swift"
+    binary = CACHE / f"speech-{hashlib.sha1(src.read_bytes()).hexdigest()[:12]}"
+    with trim_lock:
+        if not binary.exists():
+            CACHE.mkdir(parents=True, exist_ok=True)
+            tmp = CACHE / f".speech-{os.getpid()}"
+            rc, _, err = run(["swiftc", "-O", src, "-o", tmp])
+            if rc:
+                raise Fail("couldn't build the speech detector (xcode-select --install)")
+            tmp.replace(binary)
+    return binary
+
+
+def find_speech(f, dur):
+    """-> [(start, end)] where someone is talking, merged and padded so sentences stay whole."""
+    rc, out, _ = run([speech_bin(), f])
+    if rc:
+        return []
+    wins = sorted(tuple(map(float, l.split())) for l in out.splitlines() if l.strip())
+    runs_ = []
+    for s, e in wins:
+        if runs_ and s <= runs_[-1][1] + SPEECH_GAP:
+            runs_[-1][1] = max(runs_[-1][1], e)
+        else:
+            runs_.append([s, e])
+    return [(max(0.0, s - SPEECH_PAD), min(dur, e + SPEECH_PAD)) for s, e in runs_ if e - s >= SPEECH_MIN]
+
+
+def protect(bad, talk):
+    """Remove the talking stretches from the shaky parts, so nothing is cut while someone speaks."""
+    for ts, te in talk:
+        out = []
+        for s, e, p in bad:
+            if e <= ts or s >= te:
+                out.append((s, e, p))
+                continue
+            if s < ts:
+                out.append((s, ts, p))
+            if e > te:
+                out.append((te, e, p))
+        bad = out
+    return bad
 
 
 def trimmer():
@@ -430,8 +484,10 @@ def work(job, args, inplace):
     if args.drone:
         found = find_flight(t, v, lost, tracks, args.sensitivity, args.margin, args.min)
     else:
-        found = find_parts(t, v, lost, args.sensitivity, args.margin, args.min)
-    res = dict(info=info, found=found, kind="review", parts=[], tmp=None)
+        talk = [] if args.no_speech else find_speech(job.src, info["dur"])
+        found = find_parts(t, v, lost, args.sensitivity, args.margin, args.min, talk)
+    res = dict(info=info, found=found, kind="review", parts=[], tmp=None,
+               talking=not args.drone and not args.no_speech and bool(talk))
     if found is None:
         return res
     keep, bad = found
@@ -547,6 +603,7 @@ def main():
     ap.add_argument("-s", "--sensitivity", type=unit, default=0.5, metavar="0-1", help="higher removes smaller shakes (default: 0.5)")
     ap.add_argument("-m", "--min", type=positive, default=2.0, metavar="SEC", help="drop steady parts shorter than this (default: 2)")
     ap.add_argument("--margin", type=positive, default=0.25, metavar="SEC", help="extra trimmed either side of a shake (default: 0.25)")
+    ap.add_argument("--no-speech", action="store_true", help="don't protect talking (by default nothing is cut while someone speaks)")
     ap.add_argument("-j", "--jobs", type=count, default=1, help="clips processed in parallel (default: 1)")
     ap.add_argument("-f", "--overwrite", action="store_true", help="redo clips that already have results")
     ap.add_argument("-n", "--dry-run", action="store_true", help="show what would be cut, don't write anything")
@@ -668,11 +725,11 @@ def main():
                 if kind == "review":
                     say("?", job, "can't track the picture (dark, blurred or plain): not cut, check it yourself")
                 elif kind == "steady":
-                    say("✓", job, (res["found"][1][0][2][6:-1] if args.drone else "steady") + ", " + ("left as is" if dest == root else "would be copied whole" if args.dry_run else "copied whole"))
+                    say("✓", job, (res["found"][1][0][2][6:-1] if args.drone else "steady") + ", " + ("left as is" if dest == root else "would be copied whole" if args.dry_run else "copied whole") + (", talking" if res.get("talking") else ""))
                 else:
                     keep = res["found"][0]
                     nparts += len(keep)
-                    head = f"{len(keep)} {'good' if args.drone else 'steady'} part(s), {sum(e - s for s, e in keep):.1f}s of {res['info']['dur']:.1f}s" if keep else f"nothing {'worth keeping' if args.drone else 'steady long enough'}"
+                    head = (f"{len(keep)} {'good' if args.drone else 'steady'} part(s), {sum(e - s for s, e in keep):.1f}s of {res['info']['dur']:.1f}s" if keep else f"nothing {'worth keeping' if args.drone else 'steady long enough'}") + (", talking kept" if res.get("talking") else "")
                     say("✓" if keep else "–", job, head)
                     print("\n".join(describe(res, names, args.drone)), flush=True)
             board(pending.values())
